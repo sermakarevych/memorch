@@ -1,0 +1,33 @@
+[llm]
+# Judge backend: "auto" (HTTP if opencode serve is reachable, else CLI), "opencode_http", or "opencode_cli"
+backend = "auto"
+# OpenCode model used for critics, controller, and post-audit
+model = "opencode-go/muse-ember-1.1"
+# Tool-less agent profile name injected for judge calls
+agent = "memorch-judge"
+# Base URL of a running `opencode serve` instance
+server_url = "http://127.0.0.1:4096"
+# Timeout in seconds for each judge LLM call
+timeout_sec = 30
+# Seconds to probe server_url before falling back to opencode_cli in "auto" mode
+http_probe_sec = 0.5
+
+[engine]
+# Planning mode: "fast" (1 combined 4-axis call) or "panel" (4 parallel axis critics + controller merge)
+mode = "fast"
+# Maximum candidate memories retrieved and passed to planning
+max_memories = 20
+# Maximum reactive post-audit revision loops per user turn
+max_revisions = 1
+# Whether hooks fail open on judge errors so coding sessions are never blocked
+fail_open = true
+
+[store]
+# Memory store backend: "markdown" | "rag" | "composite"
+backend = "markdown"
+# Directories scanned for *.md memory files (supports ~ expansion)
+memory_dirs = ["~/.memorch/memories"]
+# Optional RAG collections queried when backend is "rag" or "composite"
+rag_collections = []
+# Directory storing per-session MemoryPlan state between pre and post hooks
+state_dir = "~/.local/share/memorch/sessions"
