@@ -1,0 +1,1 @@
+Flag memories whose use would derail the task, degrade correctness, or let stale preferences override the prompt; recommend `unused` for them. Also flag genuinely task-critical constraints that must be respected (`shadow`) so quality is protected.

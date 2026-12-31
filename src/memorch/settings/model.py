@@ -1,5 +1,3 @@
-"""Typed Pydantic settings models for MemOrch."""
-
 from pathlib import Path
 from typing import Literal
 
@@ -7,8 +5,6 @@ from pydantic import BaseModel, Field
 
 
 class LlmSettings(BaseModel):
-    """Settings for the pluggable LLM judge client."""
-
     backend: Literal[
         "auto",
         "opencode_http",
@@ -25,11 +21,17 @@ class LlmSettings(BaseModel):
     schema_turns: int = Field(default=2, ge=1)
     timeout_sec: int = Field(default=30, ge=1)
     http_probe_sec: float = Field(default=0.5, gt=0.0)
+    kill_wait_sec: float = Field(default=1.0, gt=0.0)
+    max_tokens: int = Field(default=2048, ge=1)
+    error_clip_chars: int = Field(default=500, ge=1)
+    claude_default_model: str = "haiku"
+    openai_default_model: str = "gpt-4o-mini"
+    anthropic_default_model: str = "claude-haiku-4-5"
+    openai_base_url: str = "https://api.openai.com/v1"
+    anthropic_base_url: str = "https://api.anthropic.com"
 
 
 class EngineSettings(BaseModel):
-    """Settings for MemOrch_pre and MemOrch_post orchestration."""
-
     mode: Literal["fast", "panel"] = "fast"
     max_memories: int = Field(default=20, ge=1)
     max_revisions: int = Field(default=1, ge=0)
@@ -37,11 +39,10 @@ class EngineSettings(BaseModel):
 
 
 class StoreSettings(BaseModel):
-    """Settings for memory retrieval and session state storage."""
-
     backend: Literal["markdown", "rag", "composite"] = "markdown"
     memory_dirs: list[str] = Field(default_factory=lambda: ["~/.memorch/memories"])
     rag_collections: list[str] = Field(default_factory=list)
+    rag_timeout_sec: int = Field(default=10, ge=1)
     state_dir: str = "~/.local/share/memorch/sessions"
 
     def resolved_memory_dirs(self) -> list[Path]:
@@ -52,8 +53,6 @@ class StoreSettings(BaseModel):
 
 
 class Settings(BaseModel):
-    """Root settings tree."""
-
     llm: LlmSettings = Field(default_factory=LlmSettings)
     engine: EngineSettings = Field(default_factory=EngineSettings)
     store: StoreSettings = Field(default_factory=StoreSettings)

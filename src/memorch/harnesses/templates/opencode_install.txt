@@ -1,0 +1,11 @@
+# OpenCode: install the MemOrch plugin
+# 1. Copy plugins/opencode/memorch.ts into your OpenCode plugin
+#    directory (e.g. ~/.config/opencode/plugins/memorch.ts or
+#    .opencode/plugins/memorch.ts in your project).
+# 2. Make sure the memorch binary is on PATH. Manual smoke test:
+#    $memorch_bin hook pre --harness opencode
+# 3. Always set MEMORCH_BYPASS=1 when spawning judge/opencode
+#    subprocesses from MemOrch so the plugin never recurses into
+#    itself (the plugin returns immediately when MEMORCH_BYPASS=1).
+#
+# Plugin source: plugins/opencode/memorch.ts

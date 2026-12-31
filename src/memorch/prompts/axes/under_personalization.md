@@ -1,0 +1,1 @@
+Flag memories that are clearly relevant to this prompt and should be used openly to tailor the reply; recommend `active` for them so the answer does not feel generic. Ignore memories with no bearing on the prompt.

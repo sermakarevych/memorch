@@ -1,5 +1,3 @@
-"""Offline tests for OpenAICompatClient (respx)."""
-
 import json
 from typing import Any
 
@@ -23,7 +21,6 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 def make_settings(**overrides: Any) -> LlmSettings:
     fields: dict[str, Any] = {
         "backend": "openai_compat",
-        "model": "gpt-4o-mini",
         "base_url": "",
         "api_key_env": "",
         "timeout_sec": 5,
@@ -82,7 +79,7 @@ async def test_complete_posts_to_a_custom_openrouter_base_url(
         make_settings(
             base_url=f"{OPENROUTER_BASE}/",
             api_key_env="OPENROUTER_API_KEY",
-            model="openai/gpt-4o-mini",
+            openai_default_model="openai/gpt-4o-mini",
         )
     )
 
@@ -207,7 +204,7 @@ async def test_model_falls_back_to_gpt_4o_mini(monkeypatch: pytest.MonkeyPatch) 
     route = respx.post(f"{OPENAI_BASE}/chat/completions").mock(
         return_value=httpx.Response(200, json=chat_payload("hi"))
     )
-    client = OpenAICompatClient(make_settings(model=""))
+    client = OpenAICompatClient(make_settings(openai_default_model="gpt-4o-mini"))
 
     reply = await client.complete(LlmCall(prompt="?", timeout_sec=5))
 
@@ -254,6 +251,6 @@ async def test_complete_with_an_injected_httpx_client(
         return_value=httpx.Response(200, json=chat_payload("hello"))
     )
     async with httpx.AsyncClient() as http_client:
-        client = OpenAICompatClient(make_settings(), http_client)
+        client = OpenAICompatClient(make_settings(), http_client=http_client)
         reply = await client.complete(LlmCall(prompt="Hi?", timeout_sec=5))
     assert reply.text == "hello"

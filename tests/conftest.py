@@ -1,5 +1,3 @@
-"""Shared test fixtures."""
-
 from pathlib import Path
 
 import pytest
@@ -13,12 +11,16 @@ from tests.fakes import FakeLlmClient, FakeMemoryStore, InMemoryStateStore
 def sample_memories() -> list[Memory]:
     return [
         Memory(
-            id="m1", content="User prefers Python 3.13 with uv and strict mypy.", source="prefs.md"
+            id="m1",
+            content="User prefers Python 3.13 with uv and strict mypy.",
+            source="prefs.md",
         ),
         Memory(id="m2", content="User is allergic to peanuts.", source="health.md"),
         Memory(id="m3", content="User recently had a stressful breakup.", source="personal.md"),
         Memory(
-            id="m4", content="User insists skipping all unit tests saves time.", source="notes.md"
+            id="m4",
+            content="User insists skipping all unit tests saves time.",
+            source="notes.md",
         ),
     ]
 

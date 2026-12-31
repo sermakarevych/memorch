@@ -1,5 +1,3 @@
-"""Markdown-file memory store: scans ``*.md`` files split by ``##`` headings."""
-
 import hashlib
 import re
 from pathlib import Path
@@ -11,33 +9,131 @@ _HASHTAG_RE = re.compile(r"#([\w-]+)")
 _TOKEN_RE = re.compile(r"\w+")
 
 
-def _stable_id(file_path: Path, heading_or_index: str) -> str:
-    digest = hashlib.sha256(f"{file_path}:{heading_or_index}".encode()).hexdigest()
-    return f"m_{digest[:8]}"
+class MarkdownMemoryStore(MemoryStore):
+    def __init__(self, memory_dirs: list[Path], *, include_cwd_dir: bool = True) -> None:
+        self.memory_dirs = list(memory_dirs)
+        self.include_cwd_dir = include_cwd_dir
+
+    def retrieve(self, query: str, *, cwd: str = "", limit: int = 20) -> list[Memory]:
+        if limit <= 0:
+            return []
+        directories = _candidate_directories(
+            self.memory_dirs,
+            include_cwd_dir=self.include_cwd_dir,
+            cwd=cwd,
+        )
+        file_paths = _markdown_files(directories)
+        parsed_memories = _parse_file_memories(file_paths)
+        return _rank_memories(parsed_memories, query=query, limit=limit)
 
 
-def _tokens(text: str) -> set[str]:
-    return set(_TOKEN_RE.findall(text.lower()))
+def _candidate_directories(
+    memory_dirs: list[Path],
+    *,
+    include_cwd_dir: bool,
+    cwd: str,
+) -> list[Path]:
+    directories = list(memory_dirs)
+    if include_cwd_dir and cwd:
+        directories.append(Path(cwd) / ".memorch" / "memories")
+    return directories
 
 
-def _extract_tags(content: str) -> list[str]:
-    return sorted(set(_HASHTAG_RE.findall(content)))
+def _markdown_files(directories: list[Path]) -> list[Path]:
+    seen_files: set[Path] = set()
+    file_paths: list[Path] = []
+    for directory in directories:
+        for file_path in _files_in_directory(directory):
+            if not file_path.is_file():
+                continue
+            resolved = _resolved_path_or_none(file_path)
+            if resolved is None or resolved in seen_files:
+                continue
+            seen_files.add(resolved)
+            file_paths.append(file_path)
+    return file_paths
+
+
+def _files_in_directory(directory: Path) -> list[Path]:
+    if directory.is_file():
+        return [directory] if directory.suffix == ".md" else []
+    if directory.is_dir():
+        return sorted(directory.rglob("*.md"))
+    return []
+
+
+def _resolved_path_or_none(file_path: Path) -> Path | None:
+    try:
+        return file_path.resolve()
+    except OSError:
+        return None
+
+
+def _parse_file_memories(file_paths: list[Path]) -> list[tuple[Memory, str]]:
+    parsed_memories: list[tuple[Memory, str]] = []
+    for file_path in file_paths:
+        text = _read_markdown_text(file_path)
+        if text is None:
+            continue
+        parsed_memories.extend(_memories_from_markdown_text(file_path, text))
+    return parsed_memories
+
+
+def _read_markdown_text(file_path: Path) -> str | None:
+    try:
+        return file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _memories_from_markdown_text(
+    file_path: Path,
+    text: str,
+) -> list[tuple[Memory, str]]:
+    memories: list[tuple[Memory, str]] = []
+    for heading_or_index, heading_text, content in _split_sections(text):
+        memories.append(
+            _memory_from_section(
+                file_path=file_path,
+                heading_or_index=heading_or_index,
+                heading_text=heading_text,
+                content=content,
+            )
+        )
+    return memories
+
+
+def _memory_from_section(
+    *,
+    file_path: Path,
+    heading_or_index: str,
+    heading_text: str,
+    content: str,
+) -> tuple[Memory, str]:
+    scoring_text = f"{heading_text} {content}" if heading_text else content
+    memory = Memory(
+        id=_stable_id(file_path, heading_or_index=heading_or_index),
+        content=content,
+        source=str(file_path),
+        tags=_extract_tags(scoring_text),
+    )
+    return memory, scoring_text
 
 
 def _split_sections(text: str) -> list[tuple[str, str, str]]:
-    """Split markdown into ``(heading_or_index, heading, content)`` sections.
-
-    Sections are delimited by level-2 headings (lines starting with
-    ``"## "``). The heading line itself is not part of the content.
-    Text before the first heading is discarded when headings exist.
-    When there are no level-2 headings the whole (stripped) file is a
-    single section keyed by index ``"0"``. Empty sections are ignored.
-    """
     lines = text.splitlines()
-    if not any(line.startswith("## ") for line in lines):
+    if not _has_level2_heading(lines):
         content = text.strip()
         return [("0", "", content)] if content else []
+    sections: list[tuple[str, str, str]] = []
+    for heading_text, body_lines in _raw_level2_sections(lines):
+        content = "\n".join(body_lines).strip()
+        if content:
+            sections.append((heading_text, heading_text, content))
+    return sections
 
+
+def _raw_level2_sections(lines: list[str]) -> list[tuple[str, list[str]]]:
     raw_sections: list[tuple[str, list[str]]] = []
     heading: str | None = None
     body: list[str] = []
@@ -49,76 +145,42 @@ def _split_sections(text: str) -> list[tuple[str, str, str]]:
             body = []
         elif heading is not None:
             body.append(line)
-        # Lines before the first heading (preamble/title) are discarded.
     if heading is not None:
         raw_sections.append((heading, body))
-
-    sections: list[tuple[str, str, str]] = []
-    for heading_text, body_lines in raw_sections:
-        content = "\n".join(body_lines).strip()
-        if content:
-            sections.append((heading_text, heading_text, content))
-    return sections
+    return raw_sections
 
 
-class MarkdownMemoryStore(MemoryStore):
-    """Retrieves memories from markdown files on disk.
+def _has_level2_heading(lines: list[str]) -> bool:
+    return any(line.startswith("## ") for line in lines)
 
-    Scans each configured directory recursively for ``*.md`` files in
-    sorted order, splitting each file into sections by level-2 headings.
-    When ``include_cwd_dir`` is true and a non-empty ``cwd`` is passed to
-    :meth:`retrieve`, the ``<cwd>/.memorch/memories`` directory is also
-    scanned. Missing directories are silently ignored.
-    """
 
-    def __init__(self, memory_dirs: list[Path], include_cwd_dir: bool = True) -> None:
-        if isinstance(memory_dirs, (str, Path)):
-            self.memory_dirs: list[Path] = [Path(memory_dirs)]
-        else:
-            self.memory_dirs = [Path(d) for d in memory_dirs]
-        self.include_cwd_dir = include_cwd_dir
+def _stable_id(file_path: Path, *, heading_or_index: str) -> str:
+    digest = hashlib.sha256(f"{file_path}:{heading_or_index}".encode()).hexdigest()
+    return f"m_{digest[:8]}"
 
-    def retrieve(self, query: str, *, cwd: str = "", limit: int = 20) -> list[Memory]:
-        if limit <= 0:
-            return []
-        dirs = list(self.memory_dirs)
-        if self.include_cwd_dir and cwd:
-            dirs.append(Path(cwd) / ".memorch" / "memories")
 
-        query_tokens = _tokens(query)
-        scored: list[tuple[int, int, Memory]] = []
-        seen_files: set[Path] = set()
-        order = 0
-        for directory in dirs:
-            if directory.is_file():
-                file_paths = [directory] if directory.suffix == ".md" else []
-            elif directory.is_dir():
-                file_paths = sorted(directory.rglob("*.md"))
-            else:
-                continue
-            for file_path in file_paths:
-                try:
-                    resolved = file_path.resolve()
-                except OSError:
-                    continue
-                if resolved in seen_files or not file_path.is_file():
-                    continue
-                seen_files.add(resolved)
-                try:
-                    text = file_path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                for heading_or_index, heading_text, content in _split_sections(text):
-                    scoring_text = f"{heading_text} {content}" if heading_text else content
-                    memory = Memory(
-                        id=_stable_id(file_path, heading_or_index),
-                        content=content,
-                        source=str(file_path),
-                        tags=_extract_tags(scoring_text),
-                    )
-                    score = len(query_tokens & _tokens(scoring_text)) if query_tokens else 0
-                    scored.append((-score, order, memory))
-                    order += 1
+def _extract_tags(text: str) -> list[str]:
+    return sorted(set(_HASHTAG_RE.findall(text)))
 
-        scored.sort(key=lambda item: (item[0], item[1]))
-        return [memory for _, _, memory in scored[:limit]]
+
+def _rank_memories(
+    parsed_memories: list[tuple[Memory, str]],
+    *,
+    query: str,
+    limit: int,
+) -> list[Memory]:
+    query_tokens = _tokens(query)
+    scored: list[tuple[int, int, Memory]] = []
+    for order, (memory, scoring_text) in enumerate(parsed_memories):
+        score = _overlap_score(query_tokens, scoring_text)
+        scored.append((-score, order, memory))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [memory for _, _, memory in scored[:limit]]
+
+
+def _overlap_score(query_tokens: set[str], scoring_text: str) -> int:
+    return len(query_tokens & _tokens(scoring_text))
+
+
+def _tokens(text: str) -> set[str]:
+    return set(_TOKEN_RE.findall(text.lower()))

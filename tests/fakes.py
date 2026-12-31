@@ -1,5 +1,3 @@
-"""Offline test doubles for LLM judge, memory store, and session state store."""
-
 from collections.abc import Callable
 from typing import Any
 
@@ -9,8 +7,6 @@ from memorch.store.base import MemoryStore
 
 
 class FakeLlmClient(LlmClient):
-    """Scripted or callback-driven offline LLM double."""
-
     def __init__(
         self,
         replies: list[dict[str, Any] | LlmReply | Exception] | None = None,
@@ -41,8 +37,6 @@ class FakeLlmClient(LlmClient):
 
 
 class FakeMemoryStore(MemoryStore):
-    """In-memory store returning fixed candidate memories."""
-
     def __init__(self, memories: list[Memory] | None = None) -> None:
         self.memories = list(memories or [])
         self.queries: list[str] = []
@@ -53,8 +47,6 @@ class FakeMemoryStore(MemoryStore):
 
 
 class InMemoryStateStore:
-    """In-memory StateStore double."""
-
     def __init__(self) -> None:
         self.states: dict[str, SessionPlanState] = {}
 

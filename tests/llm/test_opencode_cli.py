@@ -1,5 +1,3 @@
-"""Offline tests for OpencodeCliClient (monkeypatched subprocess)."""
-
 import asyncio
 import json
 from typing import Any
@@ -7,7 +5,7 @@ from typing import Any
 import pytest
 
 from memorch.llm.client import LlmCall, LlmError
-from memorch.llm.opencode_cli import OpencodeCliClient, prompt_of
+from memorch.llm.opencode_cli import OpencodeCliClient
 from memorch.settings.model import LlmSettings
 
 SCHEMA = {
@@ -90,14 +88,6 @@ def test_command_falls_back_to_the_settings_model() -> None:
     client = make_client()
     argv = client.command(LlmCall(prompt="Hi?"))
     assert argv[argv.index("--model") + 1] == "opencode-go/muse-ember-1.1"
-
-
-def test_prompt_of_appends_schema_instructions_only_with_a_schema() -> None:
-    assert prompt_of(LlmCall(prompt="Which?")) == "Which?"
-    text = prompt_of(LlmCall(prompt="Which?", output_schema=SCHEMA))
-    assert text.startswith("Which?\n\n")
-    assert "single raw JSON object" in text
-    assert text.endswith(json.dumps(SCHEMA))
 
 
 def test_environment_disables_tools_sets_system_prompt_and_bypasses_recursion() -> None:

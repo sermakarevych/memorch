@@ -1,19 +1,12 @@
-"""Tests for the harness catalog and package exports."""
-
 import pytest
 
 from memorch.contract import AuditDecision
-from memorch.harnesses import (
-    HARNESSES,
-    AgyHook,
-    ClaudeHook,
-    CodexHook,
-    HarnessHook,
-    OpencodeHook,
-    harness_for,
-)
-from memorch.harnesses.catalog import HARNESSES as CATALOG_HARNESSES
-from memorch.harnesses.catalog import harness_for as catalog_harness_for
+from memorch.harnesses.agy import AgyHook
+from memorch.harnesses.base import HarnessHook
+from memorch.harnesses.catalog import HARNESSES, harness_for
+from memorch.harnesses.claude import ClaudeHook
+from memorch.harnesses.codex import CodexHook
+from memorch.harnesses.opencode import OpencodeHook
 
 EXPECTED = {
     "agy": AgyHook,
@@ -25,7 +18,6 @@ EXPECTED = {
 
 def test_harnesses_registry_contents() -> None:
     assert HARNESSES == EXPECTED
-    assert CATALOG_HARNESSES is HARNESSES
     assert set(HARNESSES) == {"agy", "claude", "codex", "opencode"}
 
 
@@ -42,11 +34,6 @@ def test_harness_for_returns_correct_instance(name: str, cls: type[HarnessHook])
     instance = harness_for(name)
     assert isinstance(instance, cls)
     assert instance.name == name
-
-
-def test_harness_for_matches_catalog_function() -> None:
-    for name in EXPECTED:
-        assert type(catalog_harness_for(name)) is type(harness_for(name))
 
 
 def test_harness_for_returns_fresh_instances() -> None:

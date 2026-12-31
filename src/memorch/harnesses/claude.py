@@ -1,50 +1,27 @@
-"""Claude Code hook adapter (``UserPromptSubmit`` / ``Stop``)."""
-
 import json
 from typing import Any
 
 from memorch.contract import AuditDecision, HookInput, HookOutput, PostHookInput
 from memorch.harnesses.base import HarnessHook
-
-_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
-
-
-def _is_bypassed(env: dict[str, str]) -> bool:
-    return env.get("MEMORCH_BYPASS", "").strip().lower() in _TRUE_VALUES
-
-
-def _as_str(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    return str(value)
-
-
-def _truthy(value: Any) -> bool:
-    if isinstance(value, str):
-        return value.strip().lower() in _TRUE_VALUES
-    return bool(value)
+from memorch.harnesses.payload import as_str, first_non_empty, is_bypassed, is_truthy
 
 
 class ClaudeHook(HarnessHook):
-    """Translate Claude Code hook JSON into MemOrch domain contracts."""
-
     name = "claude"
 
     def parse_pre(self, payload: dict[str, Any], env: dict[str, str]) -> HookInput | None:
-        if _is_bypassed(env):
+        if is_bypassed(env):
             return None
-        prompt = _as_str(payload.get("prompt"))
-        if prompt.strip() == "":
+        prompt = as_str(payload.get("prompt"))
+        prompt_is_empty = prompt.strip() == ""
+        if prompt_is_empty:
             return None
-        session_id = _as_str(payload.get("session_id")) or "default"
-        cwd = _as_str(payload.get("cwd"))
+        session_id = first_non_empty(payload.get("session_id")) or "default"
         return HookInput(
             harness=self.name,
             session_id=session_id,
             prompt=prompt,
-            cwd=cwd,
+            cwd=as_str(payload.get("cwd")),
             raw=dict(payload),
         )
 
@@ -52,22 +29,25 @@ class ClaudeHook(HarnessHook):
         return HookOutput(stdout=context_block, exit_code=0)
 
     def parse_post(self, payload: dict[str, Any], env: dict[str, str]) -> PostHookInput | None:
-        if _is_bypassed(env):
+        if is_bypassed(env):
             return None
-        if _truthy(payload.get("stop_hook_active")):
+        stop_hook_is_active = is_truthy(payload.get("stop_hook_active"))
+        if stop_hook_is_active:
             return None
-        assistant_message = _as_str(
-            payload.get("last_assistant_message") or payload.get("assistant_message")
+        assistant_message = first_non_empty(
+            payload.get("last_assistant_message"),
+            payload.get("assistant_message"),
         )
-        if assistant_message.strip() == "":
+        assistant_message_is_empty = assistant_message.strip() == ""
+        if assistant_message_is_empty:
             return None
-        session_id = _as_str(payload.get("session_id")) or "default"
+        session_id = first_non_empty(payload.get("session_id")) or "default"
         return PostHookInput(
             harness=self.name,
             session_id=session_id,
             assistant_message=assistant_message,
-            cwd=_as_str(payload.get("cwd")),
-            prompt=_as_str(payload.get("prompt")),
+            cwd=as_str(payload.get("cwd")),
+            prompt=as_str(payload.get("prompt")),
             continuation_active=False,
             raw=dict(payload),
         )

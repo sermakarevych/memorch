@@ -1,5 +1,3 @@
-"""Tests for the Codex harness adapter."""
-
 import json
 
 import pytest

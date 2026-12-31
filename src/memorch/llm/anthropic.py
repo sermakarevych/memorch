@@ -1,5 +1,3 @@
-"""Anthropic Messages API judge client (`/v1/messages`)."""
-
 import os
 from typing import Any
 
@@ -7,49 +5,52 @@ import httpx
 
 from memorch.llm.client import LlmCall, LlmClient, LlmError, LlmReply
 from memorch.llm.json_parse import parse_json_object
-from memorch.llm.opencode_cli import prompt_of
+from memorch.llm.schema_prompt import prompt_with_schema
 from memorch.settings.model import LlmSettings
 
+ANTHROPIC_VERSION = "2023-06-01"
 BYPASS_HEADER = "X-MemOrch-Bypass"
-_DEFAULT_BASE_URL = "https://api.anthropic.com"
-_DEFAULT_API_KEY_ENV = "ANTHROPIC_API_KEY"
-_DEFAULT_MODEL = "claude-haiku-4-5"
+DEFAULT_API_KEY_ENV = "ANTHROPIC_API_KEY"
 
 
 class AnthropicClient(LlmClient):
-    """Judge calls against the Anthropic Messages API.
-
-    The base URL and API-key env var come from settings (Anthropic by
-    default). Every request carries X-MemOrch-Bypass: 1 so a plugin
-    hosting this process never recurses into another judge call. An httpx
-    client may be injected (for tests); otherwise a fresh client is used
-    per call.
-    """
-
     def __init__(
         self,
-        settings: LlmSettings | None = None,
-        client: httpx.AsyncClient | None = None,
+        settings: LlmSettings,
+        http_client: httpx.AsyncClient | None = None,
         api_key: str | None = None,
     ) -> None:
-        self.settings = settings if settings is not None else LlmSettings()
-        self._client = client
-        # Public alias so injected-client wiring is inspectable.
-        self.client = self._client
+        self.settings = settings
+        self.http_client = http_client
         self._api_key = api_key
-        self.api_key = api_key
 
-    def _base_url(self) -> str:
-        return (self.settings.base_url or _DEFAULT_BASE_URL).rstrip("/")
+    async def complete(self, call: LlmCall) -> LlmReply:
+        model = self._model_for(call)
+        timeout = float(call.timeout_sec or self.settings.timeout_sec)
+        headers = self._headers_for()
+        body = self._body_for(call, model=model)
+        url = f"{self._base_url()}/v1/messages"
+        response = await self._post(url, headers=headers, body=body, timeout=timeout)
+        text = _extract_text_from_payload(_json_from_response(response))
+        return LlmReply(
+            text=text,
+            output=parse_json_object(text, call.output_schema),
+            model=model,
+        )
 
-    def _api_key_env(self) -> str:
-        return self.settings.api_key_env or _DEFAULT_API_KEY_ENV
+    def _model_for(self, call: LlmCall) -> str:
+        return call.model or self.settings.anthropic_default_model
 
-    def _model(self, call: LlmCall) -> str:
-        return call.model or self.settings.model or _DEFAULT_MODEL
+    def _headers_for(self) -> dict[str, str]:
+        return {
+            "x-api-key": self._api_key_value(),
+            "anthropic-version": ANTHROPIC_VERSION,
+            "content-type": "application/json",
+            BYPASS_HEADER: "1",
+        }
 
-    def _resolve_key(self) -> str:
-        env_name = self._api_key_env()
+    def _api_key_value(self) -> str:
+        env_name = self.settings.api_key_env or DEFAULT_API_KEY_ENV
         key = self._api_key or os.environ.get(env_name, "")
         if not key:
             raise LlmError(
@@ -58,60 +59,63 @@ class AnthropicClient(LlmClient):
             )
         return key
 
-    async def complete(self, call: LlmCall) -> LlmReply:
-        model = self._model(call)
-        timeout = float(call.timeout_sec or self.settings.timeout_sec)
-        key = self._resolve_key()
-        headers = {
-            "x-api-key": key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-            BYPASS_HEADER: "1",
-        }
+    def _body_for(self, call: LlmCall, *, model: str) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
-            "max_tokens": 2048,
+            "max_tokens": self.settings.max_tokens,
             "temperature": 0,
-            "messages": [{"role": "user", "content": prompt_of(call)}],
+            "messages": [{"role": "user", "content": prompt_with_schema(call)}],
         }
         if call.system_prompt:
             body["system"] = call.system_prompt
-        url = f"{self._base_url()}/v1/messages"
+        return body
+
+    def _base_url(self) -> str:
+        return (self.settings.base_url or self.settings.anthropic_base_url).rstrip("/")
+
+    async def _post(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        timeout: float,
+    ) -> httpx.Response:
         try:
-            if self._client is not None:
-                response = await self._client.post(url, headers=headers, json=body, timeout=timeout)
+            if self.http_client is not None:
+                response = await self.http_client.post(
+                    url, headers=headers, json=body, timeout=timeout
+                )
             else:
                 async with httpx.AsyncClient(timeout=timeout) as client:
                     response = await client.post(url, headers=headers, json=body, timeout=timeout)
         except httpx.HTTPError as error:
-            raise LlmError(f"anthropic request to {url} failed: {error}") from None
+            raise LlmError(f"anthropic request to {url} failed: {error}") from error
         if not response.is_success:
-            raise LlmError(f"anthropic HTTP {response.status_code}: {response.text[:500]}")
-        text = self._extract_text(self._json(response))
-        return LlmReply(
-            text=text,
-            output=parse_json_object(text, call.output_schema),
-            model=model,
-        )
+            raise LlmError(
+                f"anthropic HTTP {response.status_code}: "
+                f"{response.text[: self.settings.error_clip_chars]}"
+            )
+        return response
 
-    @staticmethod
-    def _json(response: httpx.Response) -> Any:  # noqa: ANN401 - decoded JSON shape
-        try:
-            return response.json()
-        except ValueError as error:
-            raise LlmError(f"anthropic response was not JSON: {error}") from None
 
-    @staticmethod
-    def _extract_text(payload: Any) -> str:  # noqa: ANN401 - decoded JSON shape
-        if not isinstance(payload, dict):
-            raise LlmError("anthropic response contained no content blocks")
-        content: Any = payload.get("content")
-        if not isinstance(content, list):
-            raise LlmError("anthropic response contained no content blocks")
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text_value = block.get("text")
-                if isinstance(text_value, str):
-                    parts.append(text_value)
-        return "".join(parts)
+def _json_from_response(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError as error:
+        raise LlmError(f"anthropic response was not JSON: {error}") from error
+
+
+def _extract_text_from_payload(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        raise LlmError("anthropic response contained no content blocks")
+    content = payload.get("content")
+    if not isinstance(content, list):
+        raise LlmError("anthropic response contained no content blocks")
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text_value = block.get("text")
+            if isinstance(text_value, str):
+                parts.append(text_value)
+    return "".join(parts)

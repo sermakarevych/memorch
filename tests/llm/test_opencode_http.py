@@ -1,5 +1,3 @@
-"""Offline tests for OpencodeHttpClient / AutoOpencodeClient (respx)."""
-
 import asyncio
 import json
 from typing import Any
@@ -33,6 +31,14 @@ def make_settings(**overrides: Any) -> LlmSettings:
     }
     fields.update(overrides)
     return LlmSettings(**fields)
+
+
+def make_auto_client(settings: LlmSettings) -> AutoOpencodeClient:
+    return AutoOpencodeClient(
+        settings,
+        http_client=OpencodeHttpClient(settings),
+        cli_client=OpencodeCliClient(settings),
+    )
 
 
 def test_split_model_splits_provider_and_model() -> None:
@@ -144,7 +150,7 @@ async def test_complete_with_an_injected_httpx_client() -> None:
         return_value=httpx.Response(200, json={"parts": [{"type": "text", "text": "hello"}]})
     )
     async with httpx.AsyncClient() as http_client:
-        client = OpencodeHttpClient(make_settings(), http_client)
+        client = OpencodeHttpClient(make_settings(), http_client=http_client)
         reply = await client.complete(LlmCall(prompt="Hi?", timeout_sec=5))
     assert reply.text == "hello"
 
@@ -175,15 +181,13 @@ async def test_auto_uses_http_when_the_server_is_reachable() -> None:
     respx.post(f"{BASE}/session/ses_1/message").mock(
         return_value=httpx.Response(200, json={"parts": [{"type": "text", "text": "German"}]})
     )
-    client = AutoOpencodeClient(make_settings())
+    client = make_auto_client(make_settings())
 
     reply = await client.complete(LlmCall(prompt="?", timeout_sec=5))
     assert reply.text == "German"
 
 
 class _FakeProcess:
-    """Minimal stand-in for an asyncio subprocess process."""
-
     def __init__(self, stdout: bytes) -> None:
         self._stdout = stdout
         self.returncode = 0
@@ -214,7 +218,7 @@ async def test_auto_falls_back_to_the_cli_when_the_server_is_unreachable(
         return _FakeProcess(stream.encode())
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    client = AutoOpencodeClient(make_settings())
+    client = make_auto_client(make_settings())
 
     reply = await client.complete(LlmCall(prompt="Which language?", timeout_sec=5))
 

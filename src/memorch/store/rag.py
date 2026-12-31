@@ -1,20 +1,143 @@
-"""RAG CLI memory store: retrieves memories via the ``rag`` subprocess."""
-
 import hashlib
 import json
 import subprocess
-from typing import Any
 
 from memorch.contract import Memory
 from memorch.store.base import MemoryStore
 
 
-def _stable_id(collection: str, content: str) -> str:
-    digest = hashlib.sha256(f"{collection}:{content}".encode()).hexdigest()
-    return f"rag_{digest[:8]}"
+class RagMemoryStore(MemoryStore):
+    def __init__(
+        self,
+        collections: list[str],
+        timeout_sec: int,
+        rag_bin: str = "rag",
+    ) -> None:
+        self.collections = list(collections)
+        self.timeout_sec = timeout_sec
+        self.rag_bin = rag_bin
+
+    def retrieve(self, query: str, *, cwd: str = "", limit: int = 20) -> list[Memory]:
+        if limit <= 0:
+            return []
+        memories = _memories_from_all_collections(
+            collections=self.collections,
+            query=query,
+            rag_bin=self.rag_bin,
+            timeout_sec=self.timeout_sec,
+            limit=limit,
+        )
+        return _memories_with_unique_ids(memories, limit=limit)
 
 
-def _extract_items(payload: Any) -> list[Any]:
+def _memories_from_all_collections(
+    *,
+    collections: list[str],
+    query: str,
+    rag_bin: str,
+    timeout_sec: int,
+    limit: int,
+) -> list[Memory]:
+    memories: list[Memory] = []
+    for collection in collections:
+        memories.extend(
+            _memories_from_collection(
+                collection=collection,
+                query=query,
+                rag_bin=rag_bin,
+                timeout_sec=timeout_sec,
+                limit=limit,
+            )
+        )
+    return memories
+
+
+def _memories_from_collection(
+    *,
+    collection: str,
+    query: str,
+    rag_bin: str,
+    timeout_sec: int,
+    limit: int,
+) -> list[Memory]:
+    payload = _search_rag_payload(
+        collection=collection,
+        query=query,
+        rag_bin=rag_bin,
+        timeout_sec=timeout_sec,
+        limit=limit,
+    )
+    if payload is None:
+        return []
+    return _memories_from_payload(payload, collection=collection)
+
+
+def _search_rag_payload(
+    *,
+    collection: str,
+    query: str,
+    rag_bin: str,
+    timeout_sec: int,
+    limit: int,
+) -> object | None:
+    command = _rag_search_command(
+        collection=collection,
+        query=query,
+        rag_bin=rag_bin,
+        limit=limit,
+    )
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return _parse_rag_json_payload(completed.stdout)
+
+
+def _rag_search_command(
+    *,
+    collection: str,
+    query: str,
+    rag_bin: str,
+    limit: int,
+) -> list[str]:
+    return [
+        rag_bin,
+        "search",
+        collection,
+        query,
+        "--format",
+        "json",
+        "--limit",
+        str(limit),
+    ]
+
+
+def _parse_rag_json_payload(stdout: str) -> object | None:
+    try:
+        payload: object = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return payload
+
+
+def _memories_from_payload(payload: object, *, collection: str) -> list[Memory]:
+    memories: list[Memory] = []
+    for item in _extract_items(payload):
+        memory = _memory_from_item(item, collection=collection)
+        if memory is not None:
+            memories.append(memory)
+    return memories
+
+
+def _extract_items(payload: object) -> list[object]:
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
@@ -25,7 +148,19 @@ def _extract_items(payload: Any) -> list[Any]:
     return []
 
 
-def _extract_content(item: Any) -> str | None:
+def _memory_from_item(item: object, *, collection: str) -> Memory | None:
+    content = _extract_content(item)
+    if content is None:
+        return None
+    return Memory(
+        id=_stable_id(collection, content=content),
+        content=content,
+        source=f"rag:{collection}",
+        tags=_extract_tags(item),
+    )
+
+
+def _extract_content(item: object) -> str | None:
     if not isinstance(item, dict):
         return None
     for key in ("content", "text", "snippet"):
@@ -35,81 +170,27 @@ def _extract_content(item: Any) -> str | None:
     return None
 
 
-def _extract_tags(item: dict[str, Any]) -> list[str]:
-    raw = item.get("tags")
-    if not isinstance(raw, list):
+def _stable_id(collection: str, *, content: str) -> str:
+    digest = hashlib.sha256(f"{collection}:{content}".encode()).hexdigest()
+    return f"rag_{digest[:8]}"
+
+
+def _extract_tags(item: object) -> list[str]:
+    if not isinstance(item, dict):
         return []
-    tags = [tag for tag in raw if isinstance(tag, str) and tag]
+    raw_tags = item.get("tags")
+    if not isinstance(raw_tags, list):
+        return []
+    tags = [tag for tag in raw_tags if isinstance(tag, str) and tag]
     return list(dict.fromkeys(tags))
 
 
-class RagMemoryStore(MemoryStore):
-    """Retrieves memories by shelling out to the ``rag`` CLI per collection.
-
-    Any failure for a collection -- missing binary, timeout, non-zero
-    exit code, or invalid JSON output -- skips that collection silently
-    so retrieval never crashes.
-    """
-
-    def __init__(self, collections: list[str], rag_bin: str = "rag", timeout_sec: int = 10) -> None:
-        if isinstance(collections, str):
-            self.collections: list[str] = [collections]
-        else:
-            self.collections = list(collections)
-        self.rag_bin = rag_bin
-        self.timeout_sec = timeout_sec
-
-    def retrieve(self, query: str, *, cwd: str = "", limit: int = 20) -> list[Memory]:
-        if limit <= 0:
-            return []
-        results: list[Memory] = []
-        seen_ids: set[str] = set()
-        for collection in self.collections:
-            try:
-                completed = subprocess.run(  # noqa: PLW1510 -- non-zero handled below
-                    [
-                        self.rag_bin,
-                        "search",
-                        collection,
-                        query,
-                        "--format",
-                        "json",
-                        "--limit",
-                        str(limit),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_sec,
-                )
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                continue
-            if getattr(completed, "returncode", 0) != 0:
-                continue
-            stdout: Any = getattr(completed, "stdout", "")
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode("utf-8", errors="replace")
-            if isinstance(stdout, (list, dict)):
-                payload: Any = stdout
-            else:
-                try:
-                    payload = json.loads(stdout or "")
-                except (TypeError, ValueError):
-                    continue
-            for item in _extract_items(payload):
-                content = _extract_content(item)
-                if content is None:
-                    continue
-                memory_id = _stable_id(collection, content)
-                if memory_id in seen_ids:
-                    continue
-                seen_ids.add(memory_id)
-                tags = _extract_tags(item) if isinstance(item, dict) else []
-                results.append(
-                    Memory(
-                        id=memory_id,
-                        content=content,
-                        source=f"rag:{collection}",
-                        tags=tags,
-                    )
-                )
-        return results[:limit]
+def _memories_with_unique_ids(memories: list[Memory], *, limit: int) -> list[Memory]:
+    seen_ids: set[str] = set()
+    unique_memories: list[Memory] = []
+    for memory in memories:
+        if memory.id in seen_ids:
+            continue
+        seen_ids.add(memory.id)
+        unique_memories.append(memory)
+    return unique_memories[:limit]

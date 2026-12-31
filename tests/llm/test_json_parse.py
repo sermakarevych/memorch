@@ -1,5 +1,3 @@
-"""Offline tests for unfenced / parse_json_object."""
-
 import pytest
 
 from memorch.llm.client import BadOutput

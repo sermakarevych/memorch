@@ -1,5 +1,3 @@
-"""Tests for the Claude Code harness adapter."""
-
 import json
 
 import pytest

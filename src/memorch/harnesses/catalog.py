@@ -1,5 +1,3 @@
-"""Registry of all known harness hook adapters."""
-
 from memorch.harnesses.agy import AgyHook
 from memorch.harnesses.base import HarnessHook
 from memorch.harnesses.claude import ClaudeHook
@@ -15,16 +13,9 @@ HARNESSES: dict[str, type[HarnessHook]] = {
 
 
 def harness_for(name: str) -> HarnessHook:
-    """Return a fresh adapter instance for ``name``.
-
-    Raises:
-        ValueError: If ``name`` is not a known harness.
-    """
-    cls = HARNESSES.get(name.strip().lower())
-    if cls is None:
-        known = ", ".join(sorted(HARNESSES))
-        raise ValueError(f"Unknown harness {name!r}. Known harnesses: {known}")
-    return cls()
-
-
-__all__ = ["HARNESSES", "harness_for"]
+    harness_name = name.strip().lower()
+    harness_class = HARNESSES.get(harness_name)
+    if harness_class is None:
+        known_harnesses = ", ".join(sorted(HARNESSES))
+        raise ValueError(f"Unknown harness {name!r}. Known harnesses: {known_harnesses}")
+    return harness_class()

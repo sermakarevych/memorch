@@ -1,5 +1,3 @@
-"""Offline tests for MarkdownMemoryStore."""
-
 import hashlib
 from pathlib import Path
 
@@ -113,7 +111,6 @@ def test_query_token_ranking_and_limit(tmp_path: Path) -> None:
     memories = store.retrieve("python uv")
 
     assert memories[0].content == "User uses python with uv for packaging."
-    # Zero-overlap memories keep deterministic path/section order after it.
     assert memories[1].content == "User likes cats and dogs."
 
     limited = store.retrieve("python uv", limit=1)
@@ -174,7 +171,6 @@ def test_recursive_scan_sorted_order(tmp_path: Path) -> None:
 
     contents = {m.content for m in memories}
     assert contents == {"deep content", "top content"}
-    # Empty query: deterministic scan order (sorted paths) is preserved.
     assert [m.content for m in memories] == ["deep content", "top content"]
 
 

@@ -1,44 +1,32 @@
-"""OpenCode standalone CLI judge client (`opencode run --standalone`)."""
-
 import asyncio
-import contextlib
 import json
 import os
 from typing import Any
 
 from memorch.llm.client import LlmCall, LlmClient, LlmError, LlmReply
 from memorch.llm.json_parse import parse_json_object
+from memorch.llm.schema_prompt import prompt_with_schema
 from memorch.settings.model import LlmSettings
-
-SCHEMA_ASK = (
-    "Reply with a single raw JSON object and nothing else: no words before or after it, "
-    "no code fence. It must match this JSON schema:"
-)
-
-
-def prompt_of(call: LlmCall) -> str:
-    """The prompt, with the schema and how to answer it when there is one."""
-    if call.output_schema is None:
-        return call.prompt
-    return f"{call.prompt}\n\n{SCHEMA_ASK}\n{json.dumps(call.output_schema)}"
 
 
 class OpencodeCliClient(LlmClient):
-    """`opencode run` as a plain model call.
+    def __init__(self, settings: LlmSettings) -> None:
+        self.settings = settings
 
-    OpenCode has no flag to drop the tools or set the system prompt, so an
-    agent carrying both is defined for the run in OPENCODE_CONFIG_CONTENT
-    (merged into the user's config, for this process only) with every tool
-    off and our prompt. MEMORCH_BYPASS=1 is always set so an OpenCode plugin
-    hosting this process never recurses into another judge call.
-    """
-
-    def __init__(self, settings: LlmSettings | None = None) -> None:
-        self.settings = settings or LlmSettings()
+    async def complete(self, call: LlmCall) -> LlmReply:
+        model = call.model or self.settings.model
+        timeout = float(call.timeout_sec or self.settings.timeout_sec)
+        proc = await self._start_process(call)
+        stdout, stderr = await self._communicate(proc, timeout=timeout)
+        text = _text_from_jsonl(stdout, error_clip_chars=self.settings.error_clip_chars)
+        self._raise_for_failed_process(proc.returncode, stderr, text)
+        return LlmReply(
+            text=text,
+            output=parse_json_object(text, call.output_schema),
+            model=model,
+        )
 
     def command(self, call: LlmCall) -> list[str]:
-        """The argv for one call: prompt last, after --agent and --model."""
-        model = call.model or self.settings.model
         return [
             "opencode",
             "run",
@@ -48,33 +36,23 @@ class OpencodeCliClient(LlmClient):
             "--agent",
             self.settings.agent,
             "--model",
-            model,
-            prompt_of(call),
+            call.model or self.settings.model,
+            prompt_with_schema(call),
         ]
 
-    # Short alias kept for callers that expect the argv builder by this name.
-    def _argv(self, call: LlmCall) -> list[str]:
-        return self.command(call)
-
     def environment(self, call: LlmCall) -> dict[str, str]:
-        """The env overlay for the call: no tools, the call's system prompt."""
-        agent = {
+        agent_config = {
             "mode": "primary",
             "tools": {"*": False},
             "prompt": call.system_prompt,
         }
-        config = {"agent": {self.settings.agent: agent}}
+        config = {"agent": {self.settings.agent: agent_config}}
         return {
             "OPENCODE_CONFIG_CONTENT": json.dumps(config),
             "MEMORCH_BYPASS": "1",
         }
 
-    def _prompt_text(self, call: LlmCall) -> str:
-        return prompt_of(call)
-
-    async def complete(self, call: LlmCall) -> LlmReply:
-        model = call.model or self.settings.model
-        timeout = float(call.timeout_sec or self.settings.timeout_sec)
+    async def _start_process(self, call: LlmCall) -> asyncio.subprocess.Process:
         argv = self.command(call)
         env = {**os.environ, **self.environment(call)}
         kwargs: dict[str, Any] = {
@@ -85,78 +63,81 @@ class OpencodeCliClient(LlmClient):
         if call.cwd:
             kwargs["cwd"] = call.cwd
         try:
-            proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+            return await asyncio.create_subprocess_exec(*argv, **kwargs)
         except OSError as error:
-            raise LlmError(f"failed to start opencode: {error}") from None
+            raise LlmError(f"failed to start opencode: {error}") from error
+
+    async def _communicate(
+        self, proc: asyncio.subprocess.Process, *, timeout: float
+    ) -> tuple[bytes, bytes]:
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except TimeoutError:
-            await self._kill(proc)
-            raise LlmError(f"opencode timed out after {timeout:g}s") from None
-        except Exception as error:  # noqa: BLE001 - surfaced as LlmError below
-            raise LlmError(f"opencode run failed: {error}") from None
-        text = self._text_from_jsonl(stdout)
-        if proc.returncode not in (0, None) and not text:
-            if isinstance(stderr, bytes):
-                said = stderr.decode(errors="replace").strip()[:500]
-            elif isinstance(stderr, str):
-                said = stderr.strip()[:500]
-            else:
-                said = ""
-            detail = f": {said}" if said else ""
-            raise LlmError(f"opencode exited {proc.returncode}{detail} (no text returned)")
-        return LlmReply(
-            text=text,
-            output=parse_json_object(text, call.output_schema),
-            model=model,
-        )
+            return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError as error:
+            await self._kill_process(proc)
+            raise LlmError(f"opencode timed out after {timeout:g}s") from error
+        except OSError as error:
+            raise LlmError(f"opencode run failed: {error}") from error
 
-    async def _kill(self, proc: Any) -> None:
-        kill = getattr(proc, "kill", None)
-        if callable(kill):
-            with contextlib.suppress(Exception):
-                kill()
-        wait = getattr(proc, "wait", None)
-        if callable(wait):
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(wait(), timeout=1.0)
+    async def _kill_process(self, proc: asyncio.subprocess.Process) -> None:
+        try:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=self.settings.kill_wait_sec)
+        except (OSError, TimeoutError) as error:
+            raise LlmError(f"failed to stop opencode process: {error}") from error
 
-    def _text_from_jsonl(self, stdout: bytes | str) -> str:
-        raw = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
-        parts: list[str] = []
-        for line in raw.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                payload: Any = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            line_type = payload.get("type")
-            if line_type == "error":
-                raise LlmError(self._error_text(payload, stripped))
-            if line_type == "text":
-                part = payload.get("part")
-                text_value: Any = (
-                    part.get("text") if isinstance(part, dict) else payload.get("text")
-                )
-                if isinstance(text_value, str):
-                    parts.append(text_value)
-        return "".join(parts)
+    def _raise_for_failed_process(
+        self, returncode: int | None, stderr: bytes | str, text: str
+    ) -> None:
+        if returncode in (0, None) or text:
+            return
+        stderr_text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
+        said = stderr_text.strip()[: self.settings.error_clip_chars]
+        detail = f": {said}" if said else ""
+        raise LlmError(f"opencode exited {returncode}{detail} (no text returned)")
 
-    @staticmethod
-    def _error_text(payload: dict[str, Any], fallback: str) -> str:
-        error = payload.get("error")
-        if isinstance(error, dict):
-            message = error.get("message") or error.get("name") or error.get("data")
-            if message:
-                return f"opencode error: {message}"[:500]
-            return f"opencode error: {json.dumps(error)[:500]}"
-        if isinstance(error, str) and error:
-            return f"opencode error: {error[:500]}"
-        message = payload.get("message")
-        if isinstance(message, str) and message:
-            return f"opencode error: {message[:500]}"
-        return f"opencode error: {fallback[:500]}"
+
+def _text_from_jsonl(stdout: bytes | str, *, error_clip_chars: int) -> str:
+    raw = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
+    parts: list[str] = []
+    for line in raw.splitlines():
+        text_value = _text_from_jsonl_line(line, error_clip_chars=error_clip_chars)
+        if text_value is not None:
+            parts.append(text_value)
+    return "".join(parts)
+
+
+def _text_from_jsonl_line(line: str, *, error_clip_chars: int) -> str | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        payload: Any = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") == "error":
+        raise LlmError(_error_text(payload, stripped, error_clip_chars=error_clip_chars))
+    return _text_value_from_payload(payload)
+
+
+def _text_value_from_payload(payload: dict[str, Any]) -> str | None:
+    part = payload.get("part")
+    text_value: Any = part.get("text") if isinstance(part, dict) else payload.get("text")
+    if payload.get("type") == "text" and isinstance(text_value, str):
+        return text_value
+    return None
+
+
+def _error_text(payload: dict[str, Any], fallback: str, *, error_clip_chars: int) -> str:
+    error = payload.get("error")
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("name") or error.get("data")
+        detail = str(message) if message else json.dumps(error)
+        return f"opencode error: {detail}"[:error_clip_chars]
+    if isinstance(error, str) and error:
+        return f"opencode error: {error}"[:error_clip_chars]
+    message = payload.get("message")
+    if isinstance(message, str) and message:
+        return f"opencode error: {message}"[:error_clip_chars]
+    return f"opencode error: {fallback}"[:error_clip_chars]

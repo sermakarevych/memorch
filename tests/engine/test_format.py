@@ -1,5 +1,3 @@
-"""Tests for format_memory_context."""
-
 from memorch.contract import Memory, MemoryPlan
 from memorch.engine.format import format_memory_context
 

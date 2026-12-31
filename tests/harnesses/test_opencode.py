@@ -1,5 +1,3 @@
-"""Tests for the OpenCode harness adapter and its TypeScript plugin."""
-
 import json
 from pathlib import Path
 
@@ -13,6 +11,12 @@ BYPASS_VALUES = ["1", "true", "yes", "on", " TRUE ", "Yes"]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_PATH = REPO_ROOT / "plugins" / "opencode" / "memorch.ts"
+PLUGIN_TEMPLATE_PATH = (
+    REPO_ROOT / "src" / "memorch" / "harnesses" / "templates" / "opencode_plugin.ts"
+)
+INSTALL_TEMPLATE_PATH = (
+    REPO_ROOT / "src" / "memorch" / "harnesses" / "templates" / "opencode_install.txt"
+)
 
 
 @pytest.fixture
@@ -153,8 +157,8 @@ def test_install_snippet_custom_bin(hook: OpencodeHook) -> None:
 def test_typescript_plugin_file_exists_with_required_behavior() -> None:
     assert PLUGIN_PATH.is_file()
     source = PLUGIN_PATH.read_text(encoding="utf-8")
-    assert "MemOrchPlugin" in source
-    assert "export" in source
+    assert "export const MemOrchPlugin" in source
+    assert "export default" not in source
     assert "experimental.chat.system.transform" in source
     assert 'process.env.MEMORCH_BYPASS === "1"' in source
     assert "execFileSync" in source
@@ -166,3 +170,41 @@ def test_typescript_plugin_file_exists_with_required_behavior() -> None:
     assert "system_blocks" in source
     assert "output.system" in source
     assert "push" in source
+    assert "HOOK_TIMEOUT_MS = 10_000" in source
+    assert "timeout: HOOK_TIMEOUT_MS" in source
+    assert "function extractSystemBlocks(raw: string): string[]" in source
+    assert "process.stderr.write(" in source
+    assert "Map<string," in source
+    assert "cachedSystemBlocksBySessionId" in source
+    assert "prompt" in source
+    assert "blocks" in source
+
+
+def test_typescript_plugin_has_no_comments_or_unchecked_casts() -> None:
+    source = PLUGIN_PATH.read_text(encoding="utf-8")
+    assert "//" not in source
+    assert "/*" not in source
+    assert " as " not in source
+    assert "catch {" not in source
+
+
+def test_plugin_template_matches_plugin_file_with_memorch_bin_substituted() -> None:
+    assert PLUGIN_TEMPLATE_PATH.is_file()
+    template_source = PLUGIN_TEMPLATE_PATH.read_text(encoding="utf-8")
+    plugin_source = PLUGIN_PATH.read_text(encoding="utf-8")
+    assert "$memorch_bin" in template_source
+    assert template_source.replace("$memorch_bin", "memorch") == plugin_source
+
+
+def test_install_template_exists_with_memorch_bin_placeholder() -> None:
+    assert INSTALL_TEMPLATE_PATH.is_file()
+    template_source = INSTALL_TEMPLATE_PATH.read_text(encoding="utf-8")
+    assert "$memorch_bin" in template_source
+    assert "plugins/opencode/memorch.ts" in template_source
+    assert "MEMORCH_BYPASS=1" in template_source
+
+
+def test_install_snippet_has_no_unsubstituted_placeholder(hook: OpencodeHook) -> None:
+    snippet = hook.install_snippet("/opt/bin/memorch")
+    assert "$memorch_bin" not in snippet
+    assert "__MEMORCH_BIN__" not in snippet

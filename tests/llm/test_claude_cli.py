@@ -1,5 +1,3 @@
-"""Offline tests for ClaudeCliClient (monkeypatched subprocess)."""
-
 import asyncio
 import json
 from typing import Any
@@ -47,7 +45,6 @@ class FakeProcess:
 def make_client(**overrides: Any) -> ClaudeCliClient:
     fields: dict[str, Any] = {
         "backend": "claude_cli",
-        "model": "haiku",
         "schema_turns": 2,
         "timeout_sec": 5,
     }
@@ -106,7 +103,6 @@ def test_command_adds_system_prompt_schema_and_schema_turns() -> None:
     assert argv[argv.index("--max-turns") + 1] == "3"
     assert argv[argv.index("--system-prompt") + 1] == "Be brief."
     assert argv[argv.index("--json-schema") + 1] == json.dumps(SCHEMA)
-    # System prompt and schema come after --model, schema last.
     assert argv.index("--model") < argv.index("--system-prompt") < argv.index("--json-schema")
 
 
@@ -116,10 +112,10 @@ def test_command_omits_system_prompt_and_schema_when_absent() -> None:
     assert "--json-schema" not in argv
 
 
-def test_model_falls_back_to_haiku_when_call_and_settings_are_empty() -> None:
-    client = make_client(model="")
+def test_model_falls_back_to_claude_default_model_when_call_model_is_empty() -> None:
+    client = make_client(claude_default_model="sonnet")
     argv = client.command(LlmCall(prompt="?"))
-    assert argv[argv.index("--model") + 1] == "haiku"
+    assert argv[argv.index("--model") + 1] == "sonnet"
 
 
 async def test_complete_uses_devnull_stdin_bypass_env_and_cwd(

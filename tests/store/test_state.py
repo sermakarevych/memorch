@@ -1,5 +1,3 @@
-"""Offline tests for FileStateStore, store factories, and CompositeMemoryStore."""
-
 from pathlib import Path
 
 from memorch.contract import Memory, MemoryPlan, SessionPlanState
@@ -68,7 +66,7 @@ def test_load_missing_returns_none(tmp_path: Path) -> None:
 
 def test_delete_missing_is_no_op(tmp_path: Path) -> None:
     store = FileStateStore(tmp_path / "state")
-    store.delete("nope")  # must not raise
+    store.delete("nope")
     assert store.load("nope") is None
 
 
@@ -97,7 +95,6 @@ def test_unsafe_session_id_sanitized_on_disk(tmp_path: Path) -> None:
 
     expected = state_dir / ".._evil_session_x.json"
     assert expected.is_file()
-    # Nothing escaped the state directory.
     assert not (tmp_path / "evil session").exists()
     loaded = store.load(unsafe)
     assert loaded is not None
@@ -125,12 +122,17 @@ def test_store_for_markdown_backend(tmp_path: Path) -> None:
 
 
 def test_store_for_rag_backend() -> None:
-    settings = StoreSettings(backend="rag", rag_collections=["col-a", "col-b"])
+    settings = StoreSettings(
+        backend="rag",
+        rag_collections=["col-a", "col-b"],
+        rag_timeout_sec=3,
+    )
 
     store = store_for(settings)
 
     assert isinstance(store, RagMemoryStore)
     assert store.collections == ["col-a", "col-b"]
+    assert store.timeout_sec == settings.rag_timeout_sec
 
 
 def test_store_for_composite_backend(tmp_path: Path) -> None:
@@ -138,6 +140,7 @@ def test_store_for_composite_backend(tmp_path: Path) -> None:
         backend="composite",
         memory_dirs=[str(tmp_path / "memories")],
         rag_collections=["col"],
+        rag_timeout_sec=4,
         state_dir=str(tmp_path / "state"),
     )
 
@@ -145,7 +148,9 @@ def test_store_for_composite_backend(tmp_path: Path) -> None:
 
     assert isinstance(store, CompositeMemoryStore)
     assert isinstance(store.stores[0], MarkdownMemoryStore)
-    assert isinstance(store.stores[1], RagMemoryStore)
+    rag_store = store.stores[1]
+    assert isinstance(rag_store, RagMemoryStore)
+    assert rag_store.timeout_sec == settings.rag_timeout_sec
 
 
 def test_state_store_for(tmp_path: Path) -> None:

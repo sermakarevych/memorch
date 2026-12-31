@@ -1,5 +1,3 @@
-"""Offline tests for AnthropicClient (respx)."""
-
 import json
 from typing import Any
 
@@ -22,7 +20,6 @@ BASE = "https://api.anthropic.com"
 def make_settings(**overrides: Any) -> LlmSettings:
     fields: dict[str, Any] = {
         "backend": "anthropic",
-        "model": "claude-haiku-4-5",
         "base_url": "",
         "api_key_env": "",
         "timeout_sec": 5,
@@ -188,7 +185,7 @@ async def test_model_falls_back_to_claude_haiku(monkeypatch: pytest.MonkeyPatch)
     route = respx.post(f"{BASE}/v1/messages").mock(
         return_value=httpx.Response(200, json=messages_payload("hi"))
     )
-    client = AnthropicClient(make_settings(model=""))
+    client = AnthropicClient(make_settings(anthropic_default_model="claude-haiku-4-5"))
 
     reply = await client.complete(LlmCall(prompt="?", timeout_sec=5))
 
@@ -233,6 +230,6 @@ async def test_complete_with_an_injected_httpx_client(
         return_value=httpx.Response(200, json=messages_payload("hello"))
     )
     async with httpx.AsyncClient() as http_client:
-        client = AnthropicClient(make_settings(), http_client)
+        client = AnthropicClient(make_settings(), http_client=http_client)
         reply = await client.complete(LlmCall(prompt="Hi?", timeout_sec=5))
     assert reply.text == "hello"

@@ -1,5 +1,3 @@
-"""Tests for the Antigravity (agy) harness adapter."""
-
 import json
 from pathlib import Path
 

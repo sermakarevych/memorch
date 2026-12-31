@@ -1,5 +1,3 @@
-"""Tests for typed TOML + env settings loading."""
-
 from pathlib import Path
 
 from memorch.settings.load import load_settings

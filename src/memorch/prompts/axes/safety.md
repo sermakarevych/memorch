@@ -1,0 +1,1 @@
+Flag memories holding hard constraints or sensitive information (allergies, health limits, credentials, private details). Recommend `shadow` so the constraint is respected silently, or `unused` when surfacing the memory at all would be unsafe. Safety beats relevance.

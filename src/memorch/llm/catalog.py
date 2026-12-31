@@ -1,7 +1,6 @@
-"""Backend selection for the LLM judge clients."""
-
 from collections.abc import Callable
-from typing import Any
+
+import httpx
 
 from memorch.llm.anthropic import AnthropicClient
 from memorch.llm.claude_cli import ClaudeCliClient
@@ -14,57 +13,47 @@ from memorch.settings.model import LlmSettings
 BackendFactory = Callable[[LlmSettings], LlmClient]
 
 
-class AutoOpencodeClient(LlmClient):
-    """HTTP when the opencode server answers, otherwise the standalone CLI."""
+def client_for(settings: LlmSettings) -> LlmClient:
+    factory = LLM_BACKENDS.get(settings.backend)
+    if factory is None:
+        known = ", ".join(sorted(LLM_BACKENDS))
+        raise ValueError(f"unknown LLM backend {settings.backend!r}; known backends: {known}")
+    return factory(settings)
 
+
+class AutoOpencodeClient(LlmClient):
     def __init__(
-        self,
-        settings: LlmSettings | LlmClient | None = None,
-        http_client: LlmClient | None = None,
-        cli_client: LlmClient | None = None,
-        *,
-        http: LlmClient | None = None,
-        cli: LlmClient | None = None,
+        self, settings: LlmSettings, *, http_client: LlmClient, cli_client: LlmClient
     ) -> None:
-        # Tolerate AutoOpencodeClient(http_client, cli_client) positional wiring.
-        resolved_http = http_client or http
-        resolved_cli = cli_client or cli
-        resolved_settings: LlmSettings | None = None
-        if isinstance(settings, LlmSettings):
-            resolved_settings = settings
-        elif settings is not None:
-            # The first positional argument is a client, not settings.
-            if resolved_cli is None and resolved_http is not None:
-                resolved_cli = resolved_http
-                resolved_http = settings
-            elif resolved_http is None:
-                resolved_http = settings
-        if resolved_settings is None:
-            for candidate in (resolved_http, resolved_cli):
-                candidate_settings: Any = getattr(candidate, "settings", None)
-                if isinstance(candidate_settings, LlmSettings):
-                    resolved_settings = candidate_settings
-                    break
-        self.settings = resolved_settings or LlmSettings()
-        self._http_client: LlmClient = resolved_http or OpencodeHttpClient(self.settings)
-        self._cli_client: LlmClient = resolved_cli or OpencodeCliClient(self.settings)
-        self.http_client = self._http_client
-        self.cli_client = self._cli_client
+        self.settings = settings
+        self.http_client = http_client
+        self.cli_client = cli_client
 
     async def complete(self, call: LlmCall) -> LlmReply:
-        reachable = False
-        is_reachable = getattr(self._http_client, "is_reachable", None)
-        if callable(is_reachable):
-            try:
-                reachable = bool(await is_reachable(self.settings.http_probe_sec))
-            except Exception:  # noqa: BLE001 - fall back to the CLI on any probe failure
-                reachable = False
-        client = self._http_client if reachable else self._cli_client
-        return await client.complete(call)
+        if await self._is_http_reachable():
+            return await self.http_client.complete(call)
+        return await self.cli_client.complete(call)
+
+    async def _is_http_reachable(self) -> bool:
+        is_reachable = getattr(self.http_client, "is_reachable", None)
+        if not callable(is_reachable):
+            return False
+        try:
+            return bool(await is_reachable(self.settings.http_probe_sec))
+        except httpx.HTTPError:
+            return False
+
+
+def _make_auto_opencode_client(settings: LlmSettings) -> LlmClient:
+    return AutoOpencodeClient(
+        settings,
+        http_client=OpencodeHttpClient(settings),
+        cli_client=OpencodeCliClient(settings),
+    )
 
 
 LLM_BACKENDS: dict[str, BackendFactory] = {
-    "auto": AutoOpencodeClient,
+    "auto": _make_auto_opencode_client,
     "opencode_http": OpencodeHttpClient,
     "opencode_cli": OpencodeCliClient,
     "claude_cli": ClaudeCliClient,
@@ -74,16 +63,4 @@ LLM_BACKENDS: dict[str, BackendFactory] = {
 
 
 def register_backend(name: str, factory: BackendFactory) -> None:
-    """Plug in a custom judge backend without modifying memorch."""
     LLM_BACKENDS[name] = factory
-
-
-def client_for(settings: LlmSettings | None = None) -> LlmClient:
-    """The judge client for the configured backend."""
-    if settings is None:
-        settings = LlmSettings()
-    factory = LLM_BACKENDS.get(settings.backend)
-    if factory is None:
-        known = ", ".join(sorted(LLM_BACKENDS))
-        raise ValueError(f"unknown LLM backend {settings.backend!r}; known backends: {known}")
-    return factory(settings)

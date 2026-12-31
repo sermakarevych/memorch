@@ -1,5 +1,3 @@
-"""Tests for domain contracts and MemoryPlan reconciliation."""
-
 from memorch.contract import MemoryPlan
 
 

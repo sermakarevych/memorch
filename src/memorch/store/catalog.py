@@ -1,5 +1,3 @@
-"""Composite memory store and settings-driven store factories."""
-
 from collections.abc import Sequence
 
 from memorch.contract import Memory
@@ -11,60 +9,68 @@ from memorch.store.state import FileStateStore
 
 
 class CompositeMemoryStore(MemoryStore):
-    """Runs child stores in order, deduplicating by ``Memory.id``."""
-
-    def __init__(
-        self,
-        stores: Sequence[MemoryStore] | MemoryStore = (),
-        *extra_stores: MemoryStore,
-        children: Sequence[MemoryStore] | MemoryStore | None = None,
-    ) -> None:
-        combined: list[MemoryStore] = []
-        if isinstance(stores, MemoryStore):
-            combined.append(stores)
-        else:
-            combined.extend(stores)
-        combined.extend(extra_stores)
-        if children is not None:
-            if isinstance(children, MemoryStore):
-                combined.append(children)
-            else:
-                combined.extend(children)
-        self.stores: list[MemoryStore] = combined
-        self.children: list[MemoryStore] = combined
+    def __init__(self, stores: Sequence[MemoryStore] = ()) -> None:
+        self.stores: list[MemoryStore] = list(stores)
 
     def retrieve(self, query: str, *, cwd: str = "", limit: int = 20) -> list[Memory]:
         if limit <= 0:
             return []
-        results: list[Memory] = []
-        seen_ids: set[str] = set()
-        for store in self.stores:
-            try:
-                memories = store.retrieve(query, cwd=cwd, limit=limit)
-            except Exception:
-                continue
-            for memory in memories:
-                if memory.id in seen_ids:
-                    continue
-                seen_ids.add(memory.id)
-                results.append(memory)
-        return results[:limit]
+        memories = _memories_from_child_stores(
+            stores=self.stores,
+            query=query,
+            cwd=cwd,
+            limit=limit,
+        )
+        return _memories_with_unique_ids(memories, limit=limit)
 
 
 def store_for(settings: StoreSettings) -> MemoryStore:
-    """Build the memory store selected by ``settings.backend``."""
-    if settings.backend == "markdown":
-        return MarkdownMemoryStore(settings.resolved_memory_dirs())
     if settings.backend == "rag":
-        return RagMemoryStore(list(settings.rag_collections))
-    return CompositeMemoryStore(
-        [
-            MarkdownMemoryStore(settings.resolved_memory_dirs()),
-            RagMemoryStore(list(settings.rag_collections)),
-        ]
-    )
+        return _rag_store_for(settings)
+    if settings.backend == "composite":
+        return CompositeMemoryStore(
+            [
+                _markdown_store_for(settings),
+                _rag_store_for(settings),
+            ]
+        )
+    return _markdown_store_for(settings)
 
 
 def state_store_for(settings: StoreSettings) -> FileStateStore:
-    """Build the file-backed session state store for ``settings``."""
     return FileStateStore(settings.resolved_state_dir())
+
+
+def _memories_from_child_stores(
+    *,
+    stores: Sequence[MemoryStore],
+    query: str,
+    cwd: str,
+    limit: int,
+) -> list[Memory]:
+    memories: list[Memory] = []
+    for store in stores:
+        memories.extend(store.retrieve(query, cwd=cwd, limit=limit))
+    return memories
+
+
+def _memories_with_unique_ids(memories: list[Memory], *, limit: int) -> list[Memory]:
+    seen_ids: set[str] = set()
+    unique_memories: list[Memory] = []
+    for memory in memories:
+        if memory.id in seen_ids:
+            continue
+        seen_ids.add(memory.id)
+        unique_memories.append(memory)
+    return unique_memories[:limit]
+
+
+def _markdown_store_for(settings: StoreSettings) -> MarkdownMemoryStore:
+    return MarkdownMemoryStore(settings.resolved_memory_dirs())
+
+
+def _rag_store_for(settings: StoreSettings) -> RagMemoryStore:
+    return RagMemoryStore(
+        list(settings.rag_collections),
+        timeout_sec=settings.rag_timeout_sec,
+    )
