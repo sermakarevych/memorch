@@ -7,12 +7,22 @@ from pydantic import BaseModel, Field
 
 
 class LlmSettings(BaseModel):
-    """Settings for the OpenCode judge client."""
+    """Settings for the pluggable LLM judge client."""
 
-    backend: Literal["auto", "opencode_http", "opencode_cli"] = "auto"
+    backend: Literal[
+        "auto",
+        "opencode_http",
+        "opencode_cli",
+        "claude_cli",
+        "openai_compat",
+        "anthropic",
+    ] = "auto"
     model: str = "opencode-go/muse-ember-1.1"
     agent: str = "memorch-judge"
     server_url: str = "http://127.0.0.1:4096"
+    base_url: str = ""
+    api_key_env: str = ""
+    schema_turns: int = Field(default=2, ge=1)
     timeout_sec: int = Field(default=30, ge=1)
     http_probe_sec: float = Field(default=0.5, gt=0.0)
 

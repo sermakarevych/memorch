@@ -35,6 +35,25 @@ def _make_state_store(settings: Settings) -> StateStore:
     return state_store_for(settings.store)
 
 
+def _with_llm_overrides(
+    settings: Settings,
+    *,
+    backend: Literal[
+        "auto", "opencode_http", "opencode_cli", "claude_cli", "openai_compat", "anthropic"
+    ]
+    | None = None,
+    model: str | None = None,
+) -> Settings:
+    updates: dict[str, Any] = {}
+    if backend is not None:
+        updates["backend"] = backend
+    if model is not None:
+        updates["model"] = model
+    if not updates:
+        return settings
+    return settings.model_copy(update={"llm": settings.llm.model_copy(update=updates)})
+
+
 def _emit(out: HookOutput) -> None:
     if out.stdout:
         sys.stdout.write(out.stdout)
@@ -139,6 +158,13 @@ def pre_command(
     mode: Literal["fast", "panel"] | None = typer.Option(
         None, "--mode", help="Override the configured planning mode."
     ),
+    backend: Literal[
+        "auto", "opencode_http", "opencode_cli", "claude_cli", "openai_compat", "anthropic"
+    ]
+    | None = typer.Option(None, "--backend", help="Override the configured LLM judge backend."),
+    model: str | None = typer.Option(
+        None, "--model", help="Override the configured LLM judge model."
+    ),
     config: Annotated[Path | None, typer.Option(help="Path to a settings TOML file.")] = None,
 ) -> None:
     """Run MemOrch_pre directly and print the JSON result to stdout."""
@@ -147,6 +173,7 @@ def pre_command(
         settings = settings.model_copy(
             update={"engine": settings.engine.model_copy(update={"mode": mode})}
         )
+    settings = _with_llm_overrides(settings, backend=backend, model=model)
     result = asyncio.run(
         run_pre(
             HookInput(harness="cli", session_id=session, prompt=query, cwd=cwd),
@@ -165,10 +192,18 @@ def post_command(
     reply: str = typer.Option(..., "--reply", help="Drafted assistant reply to audit."),
     prompt: str = typer.Option("", "--prompt", help="Original user prompt, if known."),
     cwd: str = typer.Option("", "--cwd", help="Working directory for the audited reply."),
+    backend: Literal[
+        "auto", "opencode_http", "opencode_cli", "claude_cli", "openai_compat", "anthropic"
+    ]
+    | None = typer.Option(None, "--backend", help="Override the configured LLM judge backend."),
+    model: str | None = typer.Option(
+        None, "--model", help="Override the configured LLM judge model."
+    ),
     config: Annotated[Path | None, typer.Option(help="Path to a settings TOML file.")] = None,
 ) -> None:
     """Run MemOrch_post directly and print the JSON decision to stdout."""
     settings = load_settings(config_path=config)
+    settings = _with_llm_overrides(settings, backend=backend, model=model)
     decision = asyncio.run(
         run_post(
             PostHookInput(
@@ -201,13 +236,73 @@ def install_command(
 def doctor_command(
     config: Annotated[Path | None, typer.Option(help="Path to a settings TOML file.")] = None,
 ) -> None:
-    """Print a JSON status report for the OpenCode judge and MemOrch stores."""
+    """Print a JSON status report for the configured judge backend and MemOrch stores."""
     settings = load_settings(config_path=config)
+    backend = settings.llm.backend
     opencode_path = shutil.which("opencode")
-    try:
-        reachable = asyncio.run(OpencodeHttpClient(settings.llm).is_reachable())
-    except Exception:  # noqa: BLE001 - a probe must never raise
-        reachable = False
+    opencode_found = opencode_path is not None
+    reachable = False
+    # Only probe a local OpenCode server for OpenCode backends; probing is
+    # pointless (and slow) for claude_cli / HTTP-API backends.
+    if backend in {"auto", "opencode_http", "opencode_cli"}:
+        try:
+            reachable = bool(asyncio.run(OpencodeHttpClient(settings.llm).is_reachable()))
+        except Exception:  # noqa: BLE001 - a probe must never raise
+            reachable = False
+
+    opencode_backend_check: dict[str, Any] = {
+        "backend": backend,
+        "opencode_found": opencode_found,
+        "opencode_path": opencode_path,
+        "opencode_reachable": reachable,
+        "reachable": reachable,
+        "found": opencode_found,
+        "path": opencode_path,
+        "server_url": settings.llm.server_url,
+        "model": settings.llm.model,
+    }
+    if backend == "auto":
+        ok = opencode_found or reachable
+        backend_check: dict[str, Any] = opencode_backend_check
+    elif backend == "opencode_http":
+        ok = reachable
+        backend_check = opencode_backend_check
+    elif backend == "opencode_cli":
+        ok = opencode_found
+        backend_check = opencode_backend_check
+    elif backend == "claude_cli":
+        claude_path = shutil.which("claude")
+        ok = claude_path is not None
+        backend_check = {
+            "backend": "claude_cli",
+            "claude_found": claude_path is not None,
+            "claude_path": claude_path,
+        }
+    elif backend in {"openai_compat", "anthropic"}:
+        env_var = settings.llm.api_key_env or (
+            "OPENAI_API_KEY" if backend == "openai_compat" else "ANTHROPIC_API_KEY"
+        )
+        if backend == "openai_compat" and env_var.upper() == "NONE":
+            # A keyless local OpenAI-compatible server needs no key.
+            key_present = True
+        else:
+            # Only report whether the key is set, never its value.
+            key_present = bool(os.environ.get(env_var))
+        resolved_base_url = settings.llm.base_url or (
+            "https://api.openai.com/v1"
+            if backend == "openai_compat"
+            else "https://api.anthropic.com"
+        )
+        ok = key_present
+        backend_check = {
+            "backend": backend,
+            "api_key_env": env_var,
+            "api_key_set": key_present,
+            "base_url": resolved_base_url,
+        }
+    else:  # pragma: no cover - Literal makes this unreachable today
+        ok = opencode_found or reachable
+        backend_check = opencode_backend_check
 
     memory_dirs: list[dict[str, object]] = []
     for path in settings.store.resolved_memory_dirs():
@@ -219,9 +314,9 @@ def doctor_command(
 
     state_dir_path = settings.store.resolved_state_dir()
     state_dir = {"path": str(state_dir_path), "exists": state_dir_path.exists()}
-    opencode_found = opencode_path is not None
     report = {
-        "ok": opencode_found and reachable,
+        "ok": ok,
+        "backend_check": backend_check,
         "opencode_found": opencode_found,
         "opencode_path": opencode_path,
         "opencode_reachable": reachable,

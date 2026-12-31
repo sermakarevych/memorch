@@ -1,11 +1,17 @@
-"""Backend selection for the OpenCode judge clients."""
+"""Backend selection for the LLM judge clients."""
 
+from collections.abc import Callable
 from typing import Any
 
+from memorch.llm.anthropic import AnthropicClient
+from memorch.llm.claude_cli import ClaudeCliClient
 from memorch.llm.client import LlmCall, LlmClient, LlmReply
+from memorch.llm.openai_compat import OpenAICompatClient
 from memorch.llm.opencode_cli import OpencodeCliClient
 from memorch.llm.opencode_http import OpencodeHttpClient
 from memorch.settings.model import LlmSettings
+
+BackendFactory = Callable[[LlmSettings], LlmClient]
 
 
 class AutoOpencodeClient(LlmClient):
@@ -57,12 +63,27 @@ class AutoOpencodeClient(LlmClient):
         return await client.complete(call)
 
 
+LLM_BACKENDS: dict[str, BackendFactory] = {
+    "auto": AutoOpencodeClient,
+    "opencode_http": OpencodeHttpClient,
+    "opencode_cli": OpencodeCliClient,
+    "claude_cli": ClaudeCliClient,
+    "openai_compat": OpenAICompatClient,
+    "anthropic": AnthropicClient,
+}
+
+
+def register_backend(name: str, factory: BackendFactory) -> None:
+    """Plug in a custom judge backend without modifying memorch."""
+    LLM_BACKENDS[name] = factory
+
+
 def client_for(settings: LlmSettings | None = None) -> LlmClient:
     """The judge client for the configured backend."""
     if settings is None:
         settings = LlmSettings()
-    if settings.backend == "opencode_http":
-        return OpencodeHttpClient(settings)
-    if settings.backend == "opencode_cli":
-        return OpencodeCliClient(settings)
-    return AutoOpencodeClient(settings)
+    factory = LLM_BACKENDS.get(settings.backend)
+    if factory is None:
+        known = ", ".join(sorted(LLM_BACKENDS))
+        raise ValueError(f"unknown LLM backend {settings.backend!r}; known backends: {known}")
+    return factory(settings)

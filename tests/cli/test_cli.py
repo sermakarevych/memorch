@@ -60,8 +60,14 @@ def _clean_memorch_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MEMORCH_CONFIG",
         "MEMORCH_ENGINE__FAIL_OPEN",
         "MEMORCH_ENGINE__MODE",
+        "MEMORCH_LLM__API_KEY_ENV",
+        "MEMORCH_LLM__BACKEND",
+        "MEMORCH_LLM__BASE_URL",
+        "MEMORCH_LLM__MODEL",
         "MEMORCH_STORE__MEMORY_DIRS",
         "MEMORCH_STORE__STATE_DIR",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -72,11 +78,32 @@ def _write_config(
     fail_open: bool = True,
     memory_dirs: list[Path] | None = None,
     state_dir: Path | None = None,
+    llm_backend: str | None = None,
+    llm_model: str | None = None,
+    llm_api_key_env: str | None = None,
+    llm_base_url: str | None = None,
 ) -> Path:
     config = tmp_path / "settings.toml"
     dirs = memory_dirs if memory_dirs is not None else [tmp_path / "memories"]
     state = state_dir if state_dir is not None else tmp_path / "state"
-    lines = [
+    lines: list[str] = []
+    if (
+        llm_backend is not None
+        or llm_model is not None
+        or llm_api_key_env is not None
+        or llm_base_url is not None
+    ):
+        lines.append("[llm]")
+        if llm_backend is not None:
+            lines.append(f"backend = {json.dumps(llm_backend)}")
+        if llm_model is not None:
+            lines.append(f"model = {json.dumps(llm_model)}")
+        if llm_api_key_env is not None:
+            lines.append(f"api_key_env = {json.dumps(llm_api_key_env)}")
+        if llm_base_url is not None:
+            lines.append(f"base_url = {json.dumps(llm_base_url)}")
+        lines.append("")
+    lines += [
         "[engine]",
         f"fail_open = {str(fail_open).lower()}",
         "",
@@ -615,6 +642,118 @@ def test_direct_post_prints_failed_json_and_updates_state(
     assert saved.revisions == 1
 
 
+def test_direct_pre_backend_and_model_override(
+    fake_llm: FakeLlmClient,
+    fake_store: FakeMemoryStore,
+    state_store: InMemoryStateStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_factories(monkeypatch, fake_llm, fake_store, state_store)
+    captured: dict[str, Any] = {}
+
+    def capturing_make_llm(settings: Any) -> FakeLlmClient:
+        captured["make_llm_settings"] = settings
+        return fake_llm
+
+    original_run_pre = cli_app.run_pre
+
+    async def capturing_run_pre(
+        hook_input: Any,
+        store: Any,
+        llm: Any,
+        state: Any,
+        settings: Any,
+    ) -> Any:
+        captured["run_pre_settings"] = settings
+        return await original_run_pre(hook_input, store, llm, state, settings)
+
+    monkeypatch.setattr(cli_app, "_make_llm", capturing_make_llm)
+    monkeypatch.setattr(cli_app, "run_pre", capturing_run_pre)
+    fake_llm.push(dict(PLAN_REPLY))
+    config = _write_config(tmp_path)
+
+    result = runner.invoke(
+        app,
+        [
+            "pre",
+            "hello prompt",
+            "--session",
+            "s1",
+            "--backend",
+            "claude_cli",
+            "--model",
+            "haiku",
+            "--config",
+            str(config),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["make_llm_settings"].llm.backend == "claude_cli"
+    assert captured["make_llm_settings"].llm.model == "haiku"
+    assert captured["run_pre_settings"].llm.backend == "claude_cli"
+    assert captured["run_pre_settings"].llm.model == "haiku"
+
+
+def test_direct_post_backend_and_model_override(
+    sample_memories: list[Memory],
+    fake_llm: FakeLlmClient,
+    fake_store: FakeMemoryStore,
+    state_store: InMemoryStateStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_factories(monkeypatch, fake_llm, fake_store, state_store)
+    state_store.save(_seeded_state(sample_memories))
+    captured: dict[str, Any] = {}
+
+    def capturing_make_llm(settings: Any) -> FakeLlmClient:
+        captured["make_llm_settings"] = settings
+        return fake_llm
+
+    original_run_post = cli_app.run_post
+
+    async def capturing_run_post(
+        post_input: Any,
+        llm: Any,
+        state: Any,
+        settings: Any,
+    ) -> Any:
+        captured["run_post_settings"] = settings
+        return await original_run_post(post_input, llm, state, settings)
+
+    monkeypatch.setattr(cli_app, "_make_llm", capturing_make_llm)
+    monkeypatch.setattr(cli_app, "run_post", capturing_run_post)
+    fake_llm.push(dict(PASSED_AUDIT_REPLY))
+    config = _write_config(tmp_path)
+
+    result = runner.invoke(
+        app,
+        [
+            "post",
+            "--session",
+            "s1",
+            "--reply",
+            "drafted reply",
+            "--prompt",
+            "hello prompt",
+            "--backend",
+            "openai_compat",
+            "--model",
+            "gpt-4o-mini",
+            "--config",
+            str(config),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["make_llm_settings"].llm.backend == "openai_compat"
+    assert captured["make_llm_settings"].llm.model == "gpt-4o-mini"
+    assert captured["run_post_settings"].llm.backend == "openai_compat"
+    assert captured["run_post_settings"].llm.model == "gpt-4o-mini"
+
+
 @pytest.mark.parametrize(
     ("harness", "marker"),
     [
@@ -725,3 +864,242 @@ def test_doctor_reports_missing_opencode_and_dirs(
         {"path": str(memory_dir), "exists": False, "markdown_count": 0, "count": 0}
     ]
     assert data["state_dir"] == {"path": str(state_dir), "exists": False}
+
+
+def test_doctor_auto_ok_when_opencode_found_but_not_reachable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="auto")
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/fake/bin/opencode")
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", _reachable_false)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] is True
+    assert data["opencode_found"] is True
+    assert data["opencode_reachable"] is False
+    assert data["backend_check"]["backend"] == "auto"
+    assert data["backend_check"]["opencode_found"] is True
+    assert data["backend_check"]["opencode_reachable"] is False
+    # Backwards-compatible keys are preserved.
+    for key in (
+        "opencode_found",
+        "opencode_path",
+        "opencode_reachable",
+        "opencode",
+        "llm",
+        "engine",
+        "memory_dirs",
+        "state_dir",
+        "store",
+    ):
+        assert key in data
+
+
+def test_doctor_opencode_http_not_ok_when_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="opencode_http")
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/fake/bin/opencode")
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", _reachable_false)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] is False
+    assert data["opencode_found"] is True
+    assert data["opencode_reachable"] is False
+    assert data["backend_check"]["backend"] == "opencode_http"
+
+
+def test_doctor_opencode_cli_ok_when_found_but_not_reachable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="opencode_cli")
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/fake/bin/opencode")
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", _reachable_false)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] is True
+    assert data["backend_check"]["backend"] == "opencode_cli"
+    assert data["backend_check"]["opencode_found"] is True
+
+
+@pytest.mark.parametrize(
+    ("claude_path", "expected_ok"),
+    [("/fake/bin/claude", True), (None, False)],
+)
+def test_doctor_claude_cli_checks_claude_binary_and_skips_probe(
+    claude_path: str | None,
+    expected_ok: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="claude_cli")
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda cmd: claude_path if cmd == "claude" else "/fake/bin/opencode",
+    )
+    probe_calls: list[Any] = []
+
+    async def recording_reachable(*args: Any, **kwargs: Any) -> bool:
+        probe_calls.append(args)
+        return True
+
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", recording_reachable)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] is expected_ok
+    assert data["backend_check"] == {
+        "backend": "claude_cli",
+        "claude_found": claude_path is not None,
+        "claude_path": claude_path,
+    }
+    assert probe_calls == []
+    assert data["llm"]["backend"] == "claude_cli"
+    assert data["opencode_found"] is True
+
+
+def test_doctor_openai_compat_ok_with_key_and_never_prints_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="openai_compat")
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/fake/bin/opencode")
+    probe_calls: list[Any] = []
+
+    async def recording_reachable(*args: Any, **kwargs: Any) -> bool:
+        probe_calls.append(args)
+        return True
+
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", recording_reachable)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret-openai-value")
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    assert "sk-test-secret-openai-value" not in result.stdout
+    data = json.loads(result.stdout)
+    assert data["ok"] is True
+    assert data["backend_check"] == {
+        "backend": "openai_compat",
+        "api_key_env": "OPENAI_API_KEY",
+        "api_key_set": True,
+        "base_url": "https://api.openai.com/v1",
+    }
+    assert probe_calls == []
+
+
+def test_doctor_openai_compat_not_ok_without_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="openai_compat")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/fake/bin/opencode")
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", _reachable_true)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] is False
+    assert data["backend_check"]["backend"] == "openai_compat"
+    assert data["backend_check"]["api_key_env"] == "OPENAI_API_KEY"
+    assert data["backend_check"]["api_key_set"] is False
+    assert data["backend_check"]["base_url"] == "https://api.openai.com/v1"
+
+
+def test_doctor_openai_compat_custom_key_env_base_url_and_none_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secret = "custom-secret-value-must-not-appear"
+    config = _write_config(
+        tmp_path,
+        llm_backend="openai_compat",
+        llm_api_key_env="MY_CUSTOM_KEY",
+        llm_base_url="https://openrouter.example/v1",
+    )
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    monkeypatch.setenv("MY_CUSTOM_KEY", secret)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    assert secret not in result.stdout
+    data = json.loads(result.stdout)
+    assert data["ok"] is True
+    assert data["backend_check"]["api_key_env"] == "MY_CUSTOM_KEY"
+    assert data["backend_check"]["api_key_set"] is True
+    assert data["backend_check"]["base_url"] == "https://openrouter.example/v1"
+
+    # A keyless local server can declare api_key_env = "NONE".
+    config_none = _write_config(tmp_path, llm_backend="openai_compat", llm_api_key_env="NONE")
+    result_none = runner.invoke(app, ["doctor", "--config", str(config_none)])
+    assert result_none.exit_code == 0, result_none.output
+    data_none = json.loads(result_none.stdout)
+    assert data_none["ok"] is True
+    assert data_none["backend_check"]["api_key_set"] is True
+
+
+def test_doctor_anthropic_ok_with_key_and_never_prints_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="anthropic")
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/fake/bin/opencode")
+    probe_calls: list[Any] = []
+
+    async def recording_reachable(*args: Any, **kwargs: Any) -> bool:
+        probe_calls.append(args)
+        return True
+
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", recording_reachable)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-secret-value")
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    assert "sk-ant-test-secret-value" not in result.stdout
+    data = json.loads(result.stdout)
+    assert data["ok"] is True
+    assert data["backend_check"] == {
+        "backend": "anthropic",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "api_key_set": True,
+        "base_url": "https://api.anthropic.com",
+    }
+    assert probe_calls == []
+
+
+def test_doctor_anthropic_not_ok_without_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _write_config(tmp_path, llm_backend="anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    monkeypatch.setattr(OpencodeHttpClient, "is_reachable", _reachable_true)
+
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] is False
+    assert data["backend_check"]["api_key_env"] == "ANTHROPIC_API_KEY"
+    assert data["backend_check"]["api_key_set"] is False
+    assert data["backend_check"]["base_url"] == "https://api.anthropic.com"

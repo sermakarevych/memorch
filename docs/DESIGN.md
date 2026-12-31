@@ -19,7 +19,7 @@ fail-open hooks. Repo rules are in `../AGENTS.md`.
 |---|---|
 | `src/memorch/contract.py` | All domain models (engine- and harness-agnostic). |
 | `src/memorch/harnesses/` | Pure sync translation layer: `HarnessHook` ABC + `catalog.py`. |
-| `src/memorch/llm/` | OpenCode judge clients behind `LlmClient`. |
+| `src/memorch/llm/` | Pluggable LLM judge clients (OpenCode, Claude CLI, OpenAI-compatible, Anthropic, custom) behind `LlmClient`, selected by `catalog.py`. |
 | `src/memorch/store/` | Memory retrieval (`MemoryStore`) and per-session state (`StateStore`). |
 | `src/memorch/engine/` | `MemOrch_pre` (`pre.py`) and `MemOrch_post` (`post.py`) orchestration. |
 | `src/memorch/prompts/` | Flat `.md` prompt templates rendered by `render.py` (`$variable` substitution via `string.Template.safe_substitute`). |
@@ -74,16 +74,29 @@ Harness-specific details worth knowing:
   `~/.config/opencode/plugins/memorch.ts` or `.opencode/plugins/memorch.ts`)
   rather than a JSON config block.
 
-## 3. Judge clients: `LlmClient` and `AutoOpencodeClient`
+## 3. Judge clients: `LlmClient`, pluggable backends, and `AutoOpencodeClient`
 
 `LlmClient` (`src/memorch/llm/client.py`) is an async ABC with one method,
 `complete(LlmCall) -> LlmReply`. `LlmCall.for_output(Model, ...)` attaches a
 Pydantic model's JSON schema; `LlmReply.parsed(Model)` validates the reply
 and raises `BadOutput` on mismatch. The default model is strictly
-`opencode-go/muse-ember-1.1` (`[llm] model`, agent profile `memorch-judge`).
+`opencode-go/muse-ember-1.1` (`[llm] model`, agent profile `memorch-judge`),
+and that default only applies to the OpenCode backends: each backend
+interprets `[llm] model` in its own terms (for example `haiku` for
+`claude_cli`, `gpt-4o-mini` for `openai_compat`).
+
+In plain words, the judge backend decides *which account/credits pay for
+the sorting and auditing*. Users switch providers — without touching
+memory storage or the engine — via `[llm] backend` / `[llm] model` in
+`~/.config/memorch/settings.toml`, via the `MEMORCH_LLM__BACKEND` /
+`MEMORCH_LLM__MODEL` environment variables, or for one-off manual runs
+via `memorch pre/post --backend/--model` (applied in
+`src/memorch/cli/app.py` with `settings.model_copy(...)` before
+`_make_llm` / `run_pre` / `run_post`, so the override reaches the judge
+exactly like a settings-file choice would).
 
 `client_for(settings)` (`src/memorch/llm/catalog.py`) selects by
-`[llm] backend`:
+`[llm] backend` (typed as a `Literal` in `settings/model.py`):
 
 - `opencode_http` → `OpencodeHttpClient` (`opencode_http.py`): talks to a
   running `opencode serve` (`server_url`, default `http://127.0.0.1:4096`).
@@ -100,13 +113,44 @@ and raises `BadOutput` on mismatch. The default model is strictly
 - `auto` (default) → `AutoOpencodeClient`: a fast `opencode serve` HTTP
   probe (`is_reachable(http_probe_sec)`, any probe failure counts as
   unreachable) with transparent fallback to the standalone CLI client.
+- `claude_cli` → runs the judge through the installed `claude` binary as
+  `claude -p --tools ""` (no tools, no API key), spending the user's
+  Claude Code subscription instead of OpenCode/API credits; `[llm] model`
+  is passed through (for example `haiku`) and `[llm] schema_turns` bounds
+  `-json-schema` turns.
+- `openai_compat` → any OpenAI-compatible HTTP API (OpenAI, OpenRouter,
+  DeepSeek, Groq, a local server, …) via `[llm] base_url` (default
+  `https://api.openai.com/v1`) and the key named by `[llm] api_key_env`
+  (default `OPENAI_API_KEY`; `"NONE"` means a keyless local server needs
+  no key). The secret lives only in that environment variable, never in
+  the settings file.
+- `anthropic` → the direct Anthropic API via `[llm] base_url` (default
+  `https://api.anthropic.com`) and `ANTHROPIC_API_KEY` (or the variable
+  named by `[llm] api_key_env`).
+- Custom backends → developers register a factory with
+  `register_backend(name, factory)` in `memorch.llm.catalog` and then
+  select it by that name, without editing the engine — this registry is
+  the extension point that keeps `client_for` closed for modification
+  but open for new judge providers.
 
-Both clients append the expected JSON schema to the prompt
+The OpenCode clients append the expected JSON schema to the prompt
 (`prompt_of()`, shared via `opencode_cli.py`), enforce `timeout_sec`
 (default 30), and parse a single JSON object out of the reply
 (`llm/json_parse.py`). Every judge call carries the recursion guard:
 `MEMORCH_BYPASS: "1"` in the CLI subprocess environment, and the
 `X-MemOrch-Bypass: 1` header on HTTP requests (§6).
+
+`memorch doctor` is backend-aware but keeps its backwards-compatible
+keys (`opencode_found`, `opencode_path`, `opencode_reachable`,
+`opencode`, `llm`, `engine`, `memory_dirs`, `state_dir`, `store`) and
+adds a uniform `backend_check`: `auto` is `ok` when OpenCode is found
+*or* reachable, `opencode_http` needs reachable, `opencode_cli` needs
+the binary, `claude_cli` needs `claude` on `PATH`, and
+`openai_compat`/`anthropic` need their key variable set (`or`
+`api_key_env = "NONE"` for a keyless `openai_compat` server). It only
+probes `OpencodeHttpClient.is_reachable()` for the OpenCode backends,
+and for API backends it reports only `api_key_env`/`api_key_set`/
+resolved `base_url` — never the secret value.
 
 ## 4. `MemOrch_pre`: retrieval, planning modes, safety reconciliation
 
@@ -244,5 +288,10 @@ Tests stay 100% offline (per `../AGENTS.md`): no live `opencode`, `rag`, or
 network. Judge behaviour is faked (`FakeLlmClient`/`FakeMemoryStore` in
 tests, `respx`/monkeypatched subprocesses for clients), so the
 reconciliation, panel-merge, rollback/promotion, gating, and bypass rules
-above are covered deterministically. Run `just check` (ruff check, ruff
+above are covered deterministically — including the CLI judge-backend
+overrides (`memorch pre/post --backend/--model` reaching
+`_make_llm`/`run_pre`/`run_post`) and the backend-aware `memorch doctor`
+(`backend_check`, no secret values in stdout, no OpenCode HTTP probe for
+non-OpenCode backends), all with monkeypatched `shutil.which` /
+`is_reachable` / environment. Run `just check` (ruff check, ruff
 format --check, strict `mypy src`, `pytest -q`) before finishing changes.

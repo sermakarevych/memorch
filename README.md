@@ -58,7 +58,7 @@ flowchart TD
     E["Thin harness adapters"]
     F["Shared memorch engine"]
     G["Memory store - markdown, rag, or composite"]
-    H["OpenCode judge - opencode-go/muse-ember-1.1, HTTP or CLI"]
+    H["Pluggable LLM judge - OpenCode, Claude CLI, OpenAI-compat, Anthropic"]
     A --> E
     B --> E
     C --> E
@@ -81,15 +81,29 @@ Each turn runs in two steps:
    If it failed, `memorch` sends back revision feedback and updates the
    plan for that session.
 
-The judge is an OpenCode model call. The default model is
-`opencode-go/muse-ember-1.1`. Judge calls are tool-less: the judge only
-sorts or audits, it does not run tools.
+The judge is a pluggable LLM call: by default it goes through OpenCode
+with the model `opencode-go/muse-ember-1.1`, but you can switch it to
+your Claude Code subscription, any OpenAI-compatible API, or the direct
+Anthropic API. In plain words: pick whichever account or credits you
+would rather spend on the sorting and auditing. Switch with the
+`[llm] backend` / `[llm] model` settings in
+`~/.config/memorch/settings.toml`, with the environment variables
+`MEMORCH_LLM__BACKEND` / `MEMORCH_LLM__MODEL`, or for a one-off direct
+run with `memorch pre "..." --backend <name> --model <model>` (and the
+matching flags on `memorch post`). See
+[Configuration](#configuration) / "Judge backend" below. Judge calls
+are tool-less everywhere: the judge only sorts or audits, it does not
+run tools.
 
 ## Installation and quickstart
 
-You need Python 3.13+ and [`uv`](https://docs.astral.sh/uv/). If you run
-judge calls through a local server you also need OpenCode; see
-[Configuration](#configuration) for the HTTP and CLI backends.
+You need Python 3.13+ and [`uv`](https://docs.astral.sh/uv/). What else
+you need depends on the judge backend you pick: OpenCode backends need
+the `opencode` binary (and a running `opencode serve` for the HTTP
+backend), `claude_cli` needs the `claude` binary from your Claude Code
+subscription, and the `openai_compat` / `anthropic` API backends need
+an API-key environment variable — never a secret in the settings file.
+See [Configuration](#configuration) / "Judge backend" below.
 
 ```bash
 uv sync
@@ -120,7 +134,9 @@ memorch doctor
 memorch pre "Write a quick vegetarian dinner recipe"
 ```
 
-`memorch doctor` checks that `memorch` and its settings are usable.
+`memorch doctor` checks that `memorch` and the configured judge backend
+are usable (see "Judge backend" below — it reports a `backend_check`
+and never prints API-key values).
 `memorch pre "..."` runs the before-reply step for a prompt you type, so
 you can see which memories would be sorted into which bucket without
 starting a coding harness.
@@ -192,10 +208,10 @@ for you (as an environment variable for the CLI judge, and as the
 |---|---|
 | `memorch hook pre --harness <claude\|agy\|codex\|opencode>` | The before-reply hook a harness calls. Reads the harness's JSON on stdin, runs `MemOrch_pre`, and writes context back in that harness's own format. No-op when bypassed or there is nothing to inject. |
 | `memorch hook post --harness <claude\|agy\|codex\|opencode>` | The after-reply hook a harness calls. Reads the harness's JSON on stdin, runs the `MemOrch_post` audit, and reports pass or revision feedback in that harness's own format. |
-| `memorch pre "..."` | Run the before-reply planning step by hand for a prompt, without a harness, and print the JSON result (plan, memories, and context block). Optional flags include `--session`, `--cwd`, `--mode fast\|panel`, and `--config`. |
-| `memorch post --session <id> --reply "..."` | Run the after-reply audit by hand for a drafted reply in a saved session, and print the JSON decision. Optional flags include `--prompt`, `--cwd`, and `--config`. |
+| `memorch pre "..."` | Run the before-reply planning step by hand for a prompt, without a harness, and print the JSON result (plan, memories, and context block). Optional flags include `--session`, `--cwd`, `--mode fast\|panel`, `--backend`, `--model`, and `--config`. |
+| `memorch post --session <id> --reply "..."` | Run the after-reply audit by hand for a drafted reply in a saved session, and print the JSON decision. Optional flags include `--prompt`, `--cwd`, `--backend`, `--model`, and `--config`. |
 | `memorch install --harness <claude\|agy\|codex\|opencode>` | Print the ready-to-paste hook or plugin setup snippet for that harness. |
-| `memorch doctor` | Print a JSON status report (OpenCode found/reachable, judge model and backend, memory directories, and state directory) before you rely on the hooks. Optional `--config` selects a settings file. |
+| `memorch doctor` | Print a JSON status report (backend-aware `ok` plus `backend_check`, OpenCode found/reachable, judge model and backend, memory directories, and state directory) before you rely on the hooks. It never prints API-key values. Optional `--config` selects a settings file. |
 
 ## Configuration
 
@@ -213,10 +229,13 @@ List values are comma-separated.
 
 | Section | Key | Default | Meaning |
 |---|---|---|---|
-| `[llm]` | `backend` | `"auto"` | Judge backend: `auto`, `opencode_http`, or `opencode_cli`. |
-| `[llm]` | `model` | `"opencode-go/muse-ember-1.1"` | The OpenCode model used for planning and auditing. |
-| `[llm]` | `agent` | `"memorch-judge"` | Tool-less agent profile name used for judge calls. |
-| `[llm]` | `server_url` | `"http://127.0.0.1:4096"` | Base URL of a running `opencode serve` instance, used by the HTTP backend. |
+| `[llm]` | `backend` | `"auto"` | Judge backend: `auto`, `opencode_http`, `opencode_cli`, `claude_cli`, `openai_compat`, or `anthropic` (see "Judge backend" below). |
+| `[llm]` | `model` | `"opencode-go/muse-ember-1.1"` | The model used for planning and auditing; its meaning depends on the backend (for example `haiku`, `gpt-4o-mini`, or a Claude model name). |
+| `[llm]` | `agent` | `"memorch-judge"` | Tool-less agent profile name used for OpenCode judge calls. |
+| `[llm]` | `server_url` | `"http://127.0.0.1:4096"` | Base URL of a running `opencode serve` instance, used by the OpenCode HTTP/`auto` backends. |
+| `[llm]` | `base_url` | `""` | API base URL for `openai_compat` (default `https://api.openai.com/v1`) or `anthropic` (default `https://api.anthropic.com`). Empty means the backend default. |
+| `[llm]` | `api_key_env` | `""` | Name (not the value!) of the environment variable holding the API key for `openai_compat` / `anthropic`. Empty means `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. For `openai_compat`, `"NONE"` means a keyless local server. |
+| `[llm]` | `schema_turns` | `2` | Max turns for `claude_cli` when a JSON schema is used. |
 | `[llm]` | `timeout_sec` | `30` | Timeout in seconds for each judge call. |
 | `[llm]` | `http_probe_sec` | `0.5` | Seconds to probe the HTTP server in `auto` mode before falling back to the CLI. |
 | `[engine]` | `mode` | `"fast"` | Planning mode: `fast` or `panel` (see below). |
@@ -253,12 +272,65 @@ rag_collections = ["my-memories"]
   `rag` retrieves memories through the `rag` CLI from the collections in
   `rag_collections`. `composite` tries both and merges the results,
   removing duplicates.
-- **Judge backend — `auto` vs `opencode_http` vs `opencode_cli`
-  (`[llm] backend`).** `auto` (the default) uses a running
-  `opencode serve` HTTP server when it answers a quick probe, and falls
-  back to running `opencode run --standalone` as a subprocess otherwise.
-  `opencode_http` always uses the HTTP server at `server_url`.
-  `opencode_cli` always uses the standalone CLI subprocess.
+- **Judge backend — which account pays for the judge (`[llm] backend` +
+  `[llm] model`).** The judge that sorts/audits your memories can run on
+  several providers. Switching providers means switching which credits
+  you spend, not changing how memories are stored. Pick one of these
+  built-in backends:
+
+  - **OpenCode (`auto` / `opencode_http` / `opencode_cli`, the default).**
+    `auto` uses a running `opencode serve` HTTP server when it answers a
+    quick probe, and falls back to running `opencode run --standalone`
+    as a subprocess otherwise. `opencode_http` always uses the HTTP
+    server at `server_url`; `opencode_cli` always uses the standalone
+    CLI subprocess. The default model is
+    `opencode-go/muse-ember-1.1`.
+  - **Claude Code subscription (`claude_cli`).** Runs the judge through
+    your installed `claude` command (as `claude -p --tools ""`), so it
+    spends your Claude subscription instead of OpenCode/API credits. No
+    API key is needed. Example model: `haiku`.
+  - **Any OpenAI-compatible API (`openai_compat`).** One setting works
+    for OpenAI, OpenRouter, DeepSeek, Groq, and similar services: set
+    `base_url` to that service's API address and `api_key_env` to the
+    name of the environment variable holding its key (default
+    `OPENAI_API_KEY`; use `"NONE"` for a keyless local server). Example
+    model: `gpt-4o-mini`.
+  - **Direct Anthropic API (`anthropic`).** Talks straight to Anthropic
+    at `base_url` (default `https://api.anthropic.com`) using the key in
+    `ANTHROPIC_API_KEY` (or the variable named by `api_key_env`).
+  - **Custom programmatic backends.** Developers can register their own
+    judge client with `register_backend(name, factory)` in
+    `memorch.llm.catalog`, then select it by name.
+
+  Three ways to switch, from permanent to one-off:
+
+  ```toml
+  # ~/.config/memorch/settings.toml — permanent choice
+  [llm]
+  backend = "claude_cli"
+  model = "haiku"
+  ```
+
+  ```bash
+  # Environment variables — same [llm] keys, wins over the file
+  export MEMORCH_LLM__BACKEND=claude_cli
+  export MEMORCH_LLM__MODEL=haiku
+
+  # One-off, direct manual runs only (not the harness hooks)
+  memorch pre "Write a quick vegetarian dinner recipe" --backend claude_cli --model haiku
+  memorch post --session s1 --reply "drafted reply" --backend openai_compat --model gpt-4o-mini
+  ```
+
+  For the API backends, keep the secret itself in the environment, never
+  in the settings file, for example:
+  `api_key_env = "OPENAI_API_KEY"` plus a matching `base_url` for
+  OpenRouter/DeepSeek/Groq-style services. Run `memorch doctor` after
+  switching: `ok` now means "the configured backend looks usable"
+  (`auto`: OpenCode found or reachable; `opencode_http`: reachable;
+  `opencode_cli`: binary found; `claude_cli`: `claude` found;
+  `openai_compat`/`anthropic`: API-key variable set), and the
+  `backend_check` field summarises that backend's check. `doctor` never
+  prints the API-key value, only whether it is set.
 
 ## Development
 

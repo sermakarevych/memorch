@@ -1,12 +1,18 @@
 [llm]
-# Judge backend: "auto" (HTTP if opencode serve is reachable, else CLI), "opencode_http", or "opencode_cli"
+# Judge backend: "auto" | "opencode_http" | "opencode_cli" | "claude_cli" | "openai_compat" | "anthropic"
 backend = "auto"
-# OpenCode model used for critics, controller, and post-audit
+# Model name passed to the active judge backend (override when switching away from OpenCode)
 model = "opencode-go/muse-ember-1.1"
-# Tool-less agent profile name injected for judge calls
+# Tool-less agent profile name injected for OpenCode judge calls
 agent = "memorch-judge"
 # Base URL of a running `opencode serve` instance
 server_url = "http://127.0.0.1:4096"
+# Optional API base URL for "openai_compat" (default https://api.openai.com/v1) or "anthropic" (default https://api.anthropic.com)
+base_url = ""
+# Env var holding the API key for HTTP API backends (defaults: OPENAI_API_KEY / ANTHROPIC_API_KEY; never commit keys)
+api_key_env = ""
+# Max turns for claude_cli when --json-schema is used
+schema_turns = 2
 # Timeout in seconds for each judge LLM call
 timeout_sec = 30
 # Seconds to probe server_url before falling back to opencode_cli in "auto" mode
